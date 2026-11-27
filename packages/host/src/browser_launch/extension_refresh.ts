@@ -9,6 +9,7 @@
  * webSocketDebuggerUrl from the browser's /json/list — the pure pick lives here;
  * the websocket effect lives at the edge (node_deps.refreshExtensionImpl).
  */
+import { isValidInstanceId } from '@pwa-debug/shared';
 
 /** A loaded MV3 extension surfaces its service worker as a chrome-extension:// target. */
 const EXTENSION_SW_URL_RE = /^chrome-extension:\/\//;
@@ -40,4 +41,43 @@ export const extensionSwWsUrl = (
     }
   }
   return null;
+};
+
+/**
+ * Every loaded-extension service-worker target's webSocketDebuggerUrl, in
+ * list order. With isolateExtensions:false other extensions run beside
+ * pwa-debug, so callers that need OUR worker probe each one.
+ */
+export const extensionSwWsUrls = (
+  targets: readonly unknown[],
+): readonly string[] =>
+  Object.freeze(
+    targets.flatMap((t) => {
+      const one = extensionSwWsUrl([t]);
+      return one === null ? [] : [one];
+    }),
+  );
+
+/** Expression evaluated in an extension SW to read pwa-debug's identity. */
+export const INSTANCE_PROBE_EXPRESSION =
+  "chrome.storage.local.get('pwaDebugInstanceId').then((r) => ({ extensionId: chrome.runtime.id, instanceId: r.pwaDebugInstanceId ?? null }))";
+
+export type InstanceProbe = {
+  readonly extensionId: string;
+  readonly instanceId: string;
+};
+
+/**
+ * Parse INSTANCE_PROBE_EXPRESSION's returnByValue result. Null for another
+ * extension's worker (no pwa-debug instance id) or a worker that has not
+ * created its id yet.
+ */
+export const parseInstanceProbe = (value: unknown): InstanceProbe | null => {
+  if (value === null || typeof value !== 'object') return null;
+  const o = value as { extensionId?: unknown; instanceId?: unknown };
+  return typeof o.extensionId === 'string' &&
+    o.extensionId.length > 0 &&
+    isValidInstanceId(o.instanceId)
+    ? Object.freeze({ extensionId: o.extensionId, instanceId: o.instanceId })
+    : null;
 };

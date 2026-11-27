@@ -1,7 +1,8 @@
 /**
  * Sandbox profile-dir + extension-path resolution (pure).
  *
- * The persistent profile dir is deterministic (~/.pwa-debug/profiles/<browser>).
+ * The persistent profile dir is deterministic (~/.pwa-debug/profiles/<browser>,
+ * or ~/.pwa-debug/profiles/named/<browser>/<name> for a named profile).
  * The extension path is picked from an ordered candidate list — env override,
  * a host-bundled location (populated by M17 packaging), then the monorepo
  * sibling for dev — choosing the first that holds a LOADABLE unpacked extension
@@ -29,14 +30,43 @@ const PROFILE_SUBDIR: Readonly<Record<BrowserName, string>> = Object.freeze({
   opera: 'opera',
 });
 
-/** ~/.pwa-debug/profiles/<browser> — stable across host restarts, or null without HOME. */
+const PROFILE_NAME_PATTERN = /^[A-Za-z0-9_-]{1,32}$/;
+
+/**
+ * A named sandbox-persistent profile ('alice', 'bob-2', …): one dedicated
+ * profile per persona, so several sessions of the same browser can run at
+ * once. Path-safe by construction (no separators, no dots).
+ */
+// A 32-char a-p string is the shape of a bare extension id; a profile name
+// doubles as a tool target (extension_id: 'alice'), so it must never look
+// like one.
+const EXTENSION_ID_SHAPE = /^[a-p]{32}$/;
+
+export const isValidProfileName = (value: unknown): value is string =>
+  typeof value === 'string' &&
+  PROFILE_NAME_PATTERN.test(value) &&
+  !EXTENSION_ID_SHAPE.test(value);
+
+/** Subtree for named profiles: a sibling of the per-browser default dirs. */
+export const NAMED_PROFILES_SUBDIR = 'named';
+
+/**
+ * ~/.pwa-debug/profiles/<browser> — stable across host restarts, or null
+ * without HOME. A named profile lives at
+ * ~/.pwa-debug/profiles/named/<browser>/<name>: never inside the default
+ * profile dir, so discarding that one cannot take the named ones with it.
+ */
 export const persistentProfileDir = (
   browser: BrowserName,
   env: SandboxEnv,
-): string | null =>
-  env.HOME && env.HOME.length > 0
-    ? join(env.HOME, '.pwa-debug', 'profiles', PROFILE_SUBDIR[browser])
-    : null;
+  profileName?: string,
+): string | null => {
+  if (!env.HOME || env.HOME.length === 0) return null;
+  const root = join(env.HOME, '.pwa-debug', 'profiles');
+  return profileName === undefined
+    ? join(root, PROFILE_SUBDIR[browser])
+    : join(root, NAMED_PROFILES_SUBDIR, PROFILE_SUBDIR[browser], profileName);
+};
 
 /**
  * Ordered extension-dir candidates, most-authoritative first:

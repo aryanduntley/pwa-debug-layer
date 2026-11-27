@@ -6,12 +6,15 @@ import {
 import {
   defaultExtensionCandidates,
   isLoadableExtensionDir,
+  isValidProfileName,
   persistentProfileDir,
   pickExtensionPath,
 } from '../../src/browser_launch/sandbox_paths.js';
 import {
+  TEMP_RECLAIM_MIN_AGE_MS,
   createTempCleanupRegistry,
   filterTempProfileNames,
+  selectReclaimableTempProfiles,
 } from '../../src/browser_launch/cleanup.js';
 import { launchSandbox } from '../../src/browser_launch/launch_sandbox.js';
 import {
@@ -179,6 +182,24 @@ describe('buildSandboxFlatpakArgs', () => {
   });
 });
 
+describe('named persistent profiles', () => {
+  it('puts a named profile in the sibling named/ tree', () => {
+    expect(persistentProfileDir('brave', { HOME: '/h' }, 'alice')).toBe(
+      '/h/.pwa-debug/profiles/named/brave/alice',
+    );
+    expect(persistentProfileDir('brave', { HOME: '/h' })).toBe('/h/.pwa-debug/profiles/brave');
+  });
+  it('validates profile names as path-safe', () => {
+    expect(isValidProfileName('alice')).toBe(true);
+    expect(isValidProfileName('bob_2-x')).toBe(true);
+    expect(isValidProfileName('')).toBe(false);
+    expect(isValidProfileName('../x')).toBe(false);
+    expect(isValidProfileName('a/b')).toBe(false);
+    expect(isValidProfileName('a.b')).toBe(false);
+    expect(isValidProfileName('x'.repeat(33))).toBe(false);
+  });
+});
+
 describe('persistentProfileDir', () => {
   it('builds ~/.pwa-debug/profiles/<browser>', () => {
     expect(persistentProfileDir('brave', { HOME: '/h' })).toBe(
@@ -271,6 +292,51 @@ describe('createTempCleanupRegistry', () => {
     reg.register('/ok');
     expect(() => reg.cleanupAll()).not.toThrow();
     expect(reg.list()).toEqual([]);
+  });
+});
+
+describe('createTempCleanupRegistry — browsers that outlive the host', () => {
+  it('keeps dirs a running browser still holds and reports both lists', () => {
+    const removed: string[] = [];
+    const reg = createTempCleanupRegistry({
+      removeDir: (d) => removed.push(d),
+      isInUse: (d) => d === '/t/live',
+    });
+    reg.register('/t/live');
+    reg.register('/t/gone');
+    const r = reg.cleanupAll();
+    expect(removed).toEqual(['/t/gone']);
+    expect(r).toEqual({ removed: ['/t/gone'], kept: ['/t/live'] });
+    expect(reg.list()).toEqual([]);
+  });
+  it('treats an in-use check that throws as free (previous behaviour)', () => {
+    const removed: string[] = [];
+    const reg = createTempCleanupRegistry({
+      removeDir: (d) => removed.push(d),
+      isInUse: () => {
+        throw new Error('no pgrep');
+      },
+    });
+    reg.register('/t/a');
+    expect(reg.cleanupAll().removed).toEqual(['/t/a']);
+  });
+});
+
+describe('selectReclaimableTempProfiles', () => {
+  const old = TEMP_RECLAIM_MIN_AGE_MS + 1;
+  it('reclaims only dirs nothing holds and past the grace period', () => {
+    expect(
+      selectReclaimableTempProfiles([
+        { dir: '/t/free-old', ageMs: old, inUse: false },
+        { dir: '/t/held-old', ageMs: old, inUse: true },
+        { dir: '/t/free-new', ageMs: 1000, inUse: false },
+      ]),
+    ).toEqual(['/t/free-old']);
+  });
+  it('honours a custom grace period', () => {
+    expect(
+      selectReclaimableTempProfiles([{ dir: '/t/a', ageMs: 5, inUse: false }], 0),
+    ).toEqual(['/t/a']);
   });
 });
 

@@ -25,8 +25,10 @@ export const HOST_LEVEL_TOOLS: ReadonlySet<string> = new Set([
   'pdl_cdp_targets',
   'pdl_cdp_attach',
   'pdl_cdp_detach',
+  'pdl_name_connection',
   'pdl_android_devices',
   'pdl_android_attach',
+  'pdl_android_load_extension',
   'layout_sweep_status',
   'layout_sweep_cancel',
 ]);

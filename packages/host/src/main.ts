@@ -16,7 +16,11 @@ export const detectMode = (userArgs: readonly string[]): RunMode => {
 export const main = async (userArgs: readonly string[] = process.argv.slice(2)): Promise<void> => {
   if (detectMode(userArgs) === 'nmh') {
     await runNmhMode({ origin: userArgs[0] ?? '' });
-    return;
+    // NMH mode ends when its IPC link to the host or the browser's port
+    // closes, but the still-open stdin keeps the event loop alive. Without an
+    // explicit exit the browser never sees its native port drop, so the
+    // extension cannot reconnect to a restarted host.
+    process.exit(0);
   }
   await runMcpMode();
 };

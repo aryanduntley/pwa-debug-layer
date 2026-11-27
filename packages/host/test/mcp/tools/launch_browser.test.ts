@@ -10,6 +10,7 @@ import type {
   LaunchSandboxInput,
 } from '../../../src/browser_launch/types.js';
 import type { BrowserVersion } from '../../../src/browser_launch/extension_load.js';
+import type { LaunchRecord } from '../../../src/browser_launch/registry.js';
 
 const discovery = (
   browsers: BrowserDiscoveryResult['browsers'],
@@ -26,6 +27,7 @@ const makeDeps = (opts: {
   result?: Partial<LaunchResult>;
   defaultPort?: number;
   version?: BrowserVersion | null;
+  live?: readonly LaunchRecord[];
 }): LaunchBrowserCoreDeps & {
   launched: LaunchExistingInput[];
   sandboxed: LaunchSandboxInput[];
@@ -57,10 +59,13 @@ const makeDeps = (opts: {
         ...opts.result,
       });
     },
-    resolveSandboxProfileDir: (browser, mode) =>
-      opts.sandboxDir === undefined
-        ? `/h/.pwa-debug/profiles/${browser}-${mode}`
-        : opts.sandboxDir,
+    resolveSandboxProfileDir: (browser, mode, _packaging, _env, profileName) =>
+      opts.sandboxDir !== undefined
+        ? opts.sandboxDir
+        : profileName !== undefined
+          ? `/h/.pwa-debug/profiles/named/${browser}/${profileName}`
+          : `/h/.pwa-debug/profiles/${browser}-${mode}`,
+    ...(opts.live !== undefined ? { liveLaunches: async () => opts.live! } : {}),
     resolveExtensionPath: () =>
       opts.extensionPath === undefined ? '/ext/dist' : opts.extensionPath,
     readVersion: async () => opts.version ?? null,
@@ -474,5 +479,135 @@ describe('launchBrowserCore — sandbox modes', () => {
     expect(res.error).toContain('pwa-debug extension');
     expect(res.next_steps.join(' ')).toContain('PWA_DEBUG_EXTENSION_PATH');
     expect(deps.sandboxed).toHaveLength(0);
+  });
+});
+
+describe('launchBrowserCore — named profiles + concurrent-launch guards', () => {
+  const rec = (port: number, userDataDir: string): LaunchRecord =>
+    Object.freeze({
+      browser: 'brave' as const,
+      profileType: 'sandbox-persistent' as const,
+      port,
+      pid: 1,
+      browserUrl: `http://127.0.0.1:${port}`,
+      userDataDir,
+      launchedAt: 0,
+    });
+  const alice = '/h/.pwa-debug/profiles/named/brave/alice';
+
+  it('launches a named persistent profile in its own dir', async () => {
+    const deps = makeDeps({ discovery: discovery([brave], 'brave'), live: [] });
+    const r = await launchBrowserCore(
+      { browser: 'brave', mode: 'sandbox-persistent', profileName: 'alice', port: 9223 },
+      'linux',
+      {},
+      deps,
+    );
+    expect(r.ok).toBe(true);
+    expect(deps.sandboxed[0]?.userDataDir).toBe(alice);
+    expect(deps.sandboxed[0]?.port).toBe(9223);
+  });
+
+  it('refuses profileName outside sandbox-persistent', async () => {
+    const deps = makeDeps({ discovery: discovery([brave], 'brave') });
+    const r = await launchBrowserCore(
+      { browser: 'brave', mode: 'sandbox-temp', profileName: 'alice' },
+      'linux',
+      {},
+      deps,
+    );
+    expect(r.ok).toBe(false);
+    expect(deps.sandboxed).toHaveLength(0);
+  });
+
+  it('refuses a port another managed browser holds (instead of attaching to it)', async () => {
+    const deps = makeDeps({ discovery: discovery([brave], 'brave'), live: [rec(9223, alice)] });
+    const r = await launchBrowserCore(
+      { browser: 'brave', mode: 'sandbox-persistent', profileName: 'bob', port: 9223 },
+      'linux',
+      {},
+      deps,
+    );
+    expect(r.ok).toBe(false);
+    expect(JSON.stringify(r)).toMatch(/Port 9223 is already used/);
+    expect(deps.sandboxed).toHaveLength(0);
+  });
+
+  it('refuses a sandbox-temp launch on a held port before creating its dir', async () => {
+    let resolved = 0;
+    const base = makeDeps({ discovery: discovery([brave], 'brave'), live: [rec(9223, alice)] });
+    const deps = {
+      ...base,
+      resolveSandboxProfileDir: (...a: Parameters<typeof base.resolveSandboxProfileDir>) => {
+        resolved += 1;
+        return base.resolveSandboxProfileDir(...a);
+      },
+    };
+    const r = await launchBrowserCore(
+      { browser: 'brave', mode: 'sandbox-temp', port: 9223 },
+      'linux',
+      {},
+      deps,
+    );
+    expect(r.ok).toBe(false);
+    expect(resolved).toBe(0);
+  });
+
+  it('refuses a profile already open on another port', async () => {
+    const deps = makeDeps({ discovery: discovery([brave], 'brave'), live: [rec(9223, alice)] });
+    const r = await launchBrowserCore(
+      { browser: 'brave', mode: 'sandbox-persistent', profileName: 'alice', port: 9224 },
+      'linux',
+      {},
+      deps,
+    );
+    expect(r.ok).toBe(false);
+    expect(JSON.stringify(r)).toMatch(/already open in brave on port 9223/);
+  });
+
+  it('allows re-launching the same profile on its own port (idempotent attach)', async () => {
+    const deps = makeDeps({ discovery: discovery([brave], 'brave'), live: [rec(9223, alice)] });
+    const r = await launchBrowserCore(
+      { browser: 'brave', mode: 'sandbox-persistent', profileName: 'alice', port: 9223 },
+      'linux',
+      {},
+      deps,
+    );
+    expect(r.ok).toBe(true);
+    expect(deps.sandboxed).toHaveLength(1);
+  });
+});
+
+describe('launchBrowserCore — persona identification', () => {
+  it('identifies the named launch and returns how to target it', async () => {
+    const recorded: unknown[] = [];
+    const base = makeDeps({ discovery: discovery([brave], 'brave'), live: [] });
+    const deps = {
+      ...base,
+      identifyConnection: async () => 'ext#a',
+      recordLaunch: (_r: unknown, port: number, persona?: unknown) => recorded.push({ port, persona }),
+    };
+    const r = await launchBrowserCore(
+      { browser: 'brave', mode: 'sandbox-persistent', profileName: 'alice', port: 9223 },
+      'linux',
+      {},
+      deps,
+    );
+    expect(r.ok).toBe(true);
+    expect((r.data as { persona?: unknown }).persona).toEqual({ name: 'alice', connectionId: 'ext#a' });
+    expect(recorded).toEqual([{ port: 9223, persona: { profileName: 'alice', connectionId: 'ext#a' } }]);
+    expect(r.next_steps.join(' ')).toMatch(/extension_id: 'alice'/);
+  });
+
+  it('still succeeds when the connection is not identified in time', async () => {
+    const base = makeDeps({ discovery: discovery([brave], 'brave'), live: [] });
+    const r = await launchBrowserCore(
+      { browser: 'brave', mode: 'sandbox-persistent', profileName: 'alice', port: 9223 },
+      'linux',
+      {},
+      { ...base, identifyConnection: async () => null },
+    );
+    expect(r.ok).toBe(true);
+    expect((r.data as { persona?: { connectionId: unknown } }).persona?.connectionId).toBeNull();
   });
 });

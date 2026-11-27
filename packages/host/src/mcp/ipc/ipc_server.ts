@@ -13,9 +13,16 @@ import {
   type IpcRequestEnvelope,
   type IpcResponseEnvelope,
 } from './envelope.js';
+import { connectionIdOf } from './connection_id.js';
 
 export type IpcConnectionInfo = {
+  /**
+   * The connection key: the bare extension id for a legacy extension, or
+   * `<extensionId>#<instanceId>` when the extension sent a per-profile
+   * instance id (see connection_id.ts). Kept under its historical name.
+   */
   readonly extensionId: string;
+  readonly instanceId?: string;
   readonly connectedAt: number;
   readonly lastSeenAt: number;
 };
@@ -28,7 +35,7 @@ export type IpcServerOptions = {
   readonly socketPath: string;
   /**
    * Additional unix socket paths to listen on, all feeding the SAME
-   * extensionId-keyed connection map. Used for snap confinement: a
+   * connection-id-keyed map. Used for snap confinement: a
    * snap-spawned relay can only connect() to a socket under
    * ~/snap/<pkg>/common/, so the host binds one there per installed snap in
    * addition to the canonical socketPath (native/flatpak). Empty/omitted on
@@ -51,11 +58,32 @@ export type IpcServer = {
     opts?: { readonly timeoutMs?: number },
   ) => Promise<IpcResponseEnvelope>;
   readonly listConnections: () => readonly IpcConnectionInfo[];
+  /**
+   * Add a connection that arrives some other way than the unix sockets (the
+   * WebSocket link). It registers and exchanges envelopes exactly like an NMH.
+   */
+  readonly attachChannel: (channel: IpcChannel) => IpcChannelHandle;
+};
+
+/**
+ * One connection's transport, whatever carries it: an NMH unix socket or the
+ * WebSocket link. send may throw; destroy closes it.
+ */
+export type IpcChannel = {
+  readonly send: (env: IpcEnvelope) => void;
+  readonly destroy: () => void;
+};
+
+/** What a channel's owner feeds back into the server. */
+export type IpcChannelHandle = {
+  readonly receive: (env: IpcEnvelope) => void;
+  readonly closed: () => void;
 };
 
 type Conn = {
   readonly extensionId: string;
-  readonly socket: Socket;
+  readonly instanceId?: string;
+  readonly channel: IpcChannel;
   readonly connectedAt: number;
   lastSeenAt: number;
 };
@@ -72,6 +100,7 @@ const DEFAULT_TIMEOUT_MS = 5000;
 const snapshotConn = (c: Conn): IpcConnectionInfo =>
   Object.freeze({
     extensionId: c.extensionId,
+    ...(c.instanceId !== undefined && { instanceId: c.instanceId }),
     connectedAt: c.connectedAt,
     lastSeenAt: c.lastSeenAt,
   });
@@ -110,11 +139,82 @@ export const createIpcServer = async (
     }
   };
 
-  const handleSocket = (socket: Socket): void => {
+  const attachChannel = (channel: IpcChannel): IpcChannelHandle => {
     let registeredId: string | null = null;
-    const reader = createIpcFrameReader();
 
-    const onData = (chunk: Buffer): void => {
+    const receive = (env: IpcEnvelope): void => {
+      if (env.type === 'register') {
+        if (registeredId !== null) return;
+        // Keyed per browser profile when the extension sent an instanceId,
+        // so two browsers loading the same extension id coexist. The same
+        // key re-registering (that profile's SW restarted) replaces.
+        const connId = connectionIdOf(env.extensionId, env.instanceId);
+        const prior = connections.get(connId);
+        if (prior) {
+          connections.delete(connId);
+          rejectPendingFor(connId, `ipc server: connection replaced for ${connId}`);
+          prior.channel.destroy();
+        }
+        registeredId = connId;
+        const now = Date.now();
+        const conn: Conn = {
+          extensionId: connId,
+          ...(env.instanceId !== undefined && { instanceId: env.instanceId }),
+          channel,
+          connectedAt: now,
+          lastSeenAt: now,
+        };
+        connections.set(connId, conn);
+        opts.onRegister?.(snapshotConn(conn));
+        return;
+      }
+      if (registeredId === null) {
+        channel.destroy();
+        return;
+      }
+      const conn = connections.get(registeredId);
+      if (!conn) return;
+      conn.lastSeenAt = Date.now();
+      if (env.type === 'response') {
+        const p = pending.get(env.requestId);
+        if (p && p.extensionId === registeredId) {
+          clearTimeout(p.timeoutHandle);
+          pending.delete(env.requestId);
+          p.resolve(env);
+        }
+      } else if (env.type === 'request') {
+        opts.onRequest?.(registeredId, env);
+      } else if (env.type === 'event') {
+        opts.onEvent?.(registeredId, env);
+      }
+    };
+
+    const closed = (): void => {
+      if (registeredId === null) return;
+      const conn = connections.get(registeredId);
+      if (conn && conn.channel === channel) {
+        connections.delete(registeredId);
+        rejectPendingFor(registeredId, `ipc server: connection closed for ${registeredId}`);
+        opts.onDisconnect?.(registeredId);
+      }
+    };
+
+    return Object.freeze({ receive, closed });
+  };
+
+  const handleSocket = (socket: Socket): void => {
+    const reader = createIpcFrameReader();
+    const handle = attachChannel(
+      Object.freeze({
+        send: (env: IpcEnvelope) => {
+          socket.write(encodeIpcEnvelope(env));
+        },
+        destroy: () => {
+          socket.destroy();
+        },
+      }),
+    );
+    socket.on('data', (chunk: Buffer) => {
       let envelopes: readonly IpcEnvelope[];
       try {
         envelopes = reader.push(chunk);
@@ -122,69 +222,9 @@ export const createIpcServer = async (
         socket.destroy(err as Error);
         return;
       }
-      for (const env of envelopes) {
-        if (env.type === 'register') {
-          if (registeredId !== null) continue;
-          const prior = connections.get(env.extensionId);
-          if (prior) {
-            connections.delete(env.extensionId);
-            rejectPendingFor(
-              env.extensionId,
-              `ipc server: connection replaced for ${env.extensionId}`,
-            );
-            prior.socket.destroy();
-          }
-          registeredId = env.extensionId;
-          const now = Date.now();
-          const conn: Conn = {
-            extensionId: env.extensionId,
-            socket,
-            connectedAt: now,
-            lastSeenAt: now,
-          };
-          connections.set(env.extensionId, conn);
-          opts.onRegister?.(snapshotConn(conn));
-          continue;
-        }
-        if (registeredId === null) {
-          socket.destroy(
-            new Error('ipc server: client sent envelope before register'),
-          );
-          return;
-        }
-        const conn = connections.get(registeredId);
-        if (!conn) continue;
-        conn.lastSeenAt = Date.now();
-        if (env.type === 'response') {
-          const p = pending.get(env.requestId);
-          if (p && p.extensionId === registeredId) {
-            clearTimeout(p.timeoutHandle);
-            pending.delete(env.requestId);
-            p.resolve(env);
-          }
-        } else if (env.type === 'request') {
-          opts.onRequest?.(registeredId, env);
-        } else if (env.type === 'event') {
-          opts.onEvent?.(registeredId, env);
-        }
-      }
-    };
-
-    const onClose = (): void => {
-      if (registeredId === null) return;
-      const conn = connections.get(registeredId);
-      if (conn && conn.socket === socket) {
-        connections.delete(registeredId);
-        rejectPendingFor(
-          registeredId,
-          `ipc server: connection closed for ${registeredId}`,
-        );
-        opts.onDisconnect?.(registeredId);
-      }
-    };
-
-    socket.on('data', onData);
-    socket.on('close', onClose);
+      for (const env of envelopes) handle.receive(env);
+    });
+    socket.on('close', () => handle.closed());
     socket.on('error', () => {
       // 'close' will follow; intentional no-op to avoid uncaught error events.
     });
@@ -245,7 +285,7 @@ export const createIpcServer = async (
       });
     }
     try {
-      conn.socket.write(encodeIpcEnvelope(env));
+      conn.channel.send(env);
       return Object.freeze({ ok: true as const });
     } catch (err) {
       return Object.freeze({
@@ -298,7 +338,7 @@ export const createIpcServer = async (
     }
     pending.clear();
     for (const conn of connections.values()) {
-      conn.socket.destroy();
+      conn.channel.destroy();
     }
     connections.clear();
     await Promise.all(
@@ -322,5 +362,5 @@ export const createIpcServer = async (
     }
   };
 
-  return Object.freeze({ close, sendTo, request, listConnections });
+  return Object.freeze({ close, sendTo, request, listConnections, attachChannel });
 };

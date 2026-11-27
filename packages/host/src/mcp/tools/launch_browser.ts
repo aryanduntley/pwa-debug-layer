@@ -24,7 +24,15 @@ import {
   resolveSandboxProfileDir,
   resolveExtensionPath,
   readTargetBrowserVersion,
+  identifyConnectionImpl,
 } from '../../browser_launch/node_deps.js';
+import {
+  describeLaunchConflict,
+  findSandboxLaunchConflict,
+  type LaunchConflict,
+} from '../../browser_launch/launch_conflicts.js';
+import type { LaunchRecord } from '../../browser_launch/registry.js';
+import { isValidProfileName } from '../../browser_launch/sandbox_paths.js';
 import {
   extensionLoadStrategy,
   debugPortBlockedOnDefaultProfile,
@@ -58,6 +66,10 @@ const inputSchema = {
   packaging: z.enum(PACKAGINGS).optional(),
   isolateExtensions: z.boolean().optional(),
   extraArgs: z.array(z.string()).optional(),
+  profileName: z
+    .string()
+    .refine(isValidProfileName, 'profileName must be 1-32 chars of A-Z a-z 0-9 _ -')
+    .optional(),
 };
 
 const isSandboxMode = (mode: string): mode is SandboxMode =>
@@ -149,6 +161,7 @@ export type LaunchBrowserCoreDeps = {
     mode: SandboxMode,
     packaging: Packaging,
     env: NodeJS.ProcessEnv,
+    profileName?: string,
   ) => string | null;
   readonly resolveExtensionPath: (env: NodeJS.ProcessEnv) => string | null;
   /** Read the target's brand+version so the extension-load strategy can branch
@@ -158,8 +171,27 @@ export type LaunchBrowserCoreDeps = {
     target: DiscoveredBrowser,
   ) => Promise<BrowserVersion | null>;
   readonly launchSandbox: (input: LaunchSandboxInput) => Promise<LaunchResult>;
-  /** Record a successful launch (for pdl_browser_status). */
-  readonly recordLaunch: (result: LaunchResult, port: number) => void;
+  /** Record a successful launch (for pdl_browser_status); persona fields for named profiles. */
+  readonly recordLaunch: (
+    result: LaunchResult,
+    port: number,
+    persona?: { readonly profileName: string; readonly connectionId?: string },
+  ) => void;
+  /**
+   * The extension connection id (extId#instanceId) of the browser on `port`,
+   * read over CDP; lets a named profile be targeted by name. Omitted → skip.
+   */
+  readonly identifyConnection?: (port: number) => Promise<string | null>;
+  /**
+   * Managed launches whose debug port still answers, for the sandbox conflict
+   * check (port already taken / profile already open). Omitted → no check.
+   */
+  readonly liveLaunches?: () => Promise<readonly LaunchRecord[]>;
+};
+
+const conflictResponse = (c: LaunchConflict): ToolResponse => {
+  const { message, nextSteps } = describeLaunchConflict(c);
+  return errorResponse(message, [...nextSteps]);
 };
 
 const cdpHint = (browserUrl: string): string =>
@@ -188,7 +220,7 @@ const nextStepsFor = (result: LaunchResult): string[] => {
     if (sandbox) {
       const lifetime =
         result.profileType === 'sandbox-temp'
-          ? ' This temp profile is removed on host shutdown.'
+          ? ' This temp profile outlives host restarts while the browser runs; once the browser has exited it is deleted at the next host start or shutdown (pdl_close_browser session:"discard" deletes it at once).'
           : ' This profile persists across host restarts.';
       // When the launch degraded (manual-guided: branded Chrome >=142 couldn't
       // preload the extension), don't claim it's preloaded — the detailed manual
@@ -254,14 +286,27 @@ const packagingChoiceHint = (
  * target is a flatpak app, and a packaging-choice step when the chosen browser
  * is also installed under other packagings (and none was explicitly requested).
  */
+export type PersonaInfo = {
+  readonly name: string;
+  readonly connectionId: string | null;
+};
+
+/** next_steps line for a named profile: how to target it by name. */
+export const personaGuidance = (p: PersonaInfo): string =>
+  p.connectionId !== null
+    ? `Persona '${p.name}' is connection ${p.connectionId}. Target it on any pwa-debug tool with extension_id: '${p.name}' (the connection id works too).`
+    : `Persona '${p.name}' launched, but its extension connection was not identified yet (the extension may still be starting). extension_id: '${p.name}' resolves once it connects; host_status lists the connection meanwhile.`;
+
 const launchOk = (
   result: LaunchResult,
   target: DiscoveredBrowser,
   alternatives: readonly Packaging[],
   packagingRequested: boolean,
   manualGuided?: { readonly extensionPath: string },
+  persona?: PersonaInfo,
 ): ToolResponse => {
   const steps = nextStepsFor(result);
+  if (persona) steps.push(personaGuidance(persona));
   // Manual provisioning takes priority in the guidance order — it's the reason
   // pwa-debug won't connect yet, so the AI should relay it first.
   if (manualGuided) {
@@ -273,7 +318,7 @@ const launchOk = (
   if (!packagingRequested && alternatives.length > 0) {
     steps.push(packagingChoiceHint(target, alternatives));
   }
-  return okResponse(result, steps);
+  return okResponse(persona ? { ...result, persona } : result, steps);
 };
 
 /**
@@ -321,18 +366,38 @@ export const launchBrowserCore = async (
     ]);
   }
 
+  if (args.profileName !== undefined && mode !== 'sandbox-persistent') {
+    return errorResponse(
+      `profileName applies to mode 'sandbox-persistent' only (got mode '${mode}').`,
+      [
+        "Re-run with mode: 'sandbox-persistent' and the profileName, e.g. { browser: 'brave', mode: 'sandbox-persistent', profileName: 'alice', port: 9223 }. sandbox-temp profiles are always fresh and unnamed.",
+      ],
+    );
+  }
+
   if (isSandboxMode(mode)) {
+    const live = (await deps.liveLaunches?.()) ?? [];
+    // A temp dir is created by resolving it, so check the port first.
+    if (mode === 'sandbox-temp') {
+      const portConflict = findSandboxLaunchConflict({ port, userDataDir: null, live });
+      if (portConflict) return conflictResponse(portConflict);
+    }
     const userDataDir = deps.resolveSandboxProfileDir(
       target.browser,
       mode,
       target.packaging,
       env,
+      args.profileName,
     );
     if (!userDataDir) {
       return errorResponse(
         `Could not resolve a ${mode} profile dir for ${target.browser} on ${platform}.`,
         ['Linux is first-class; macOS/Windows sandbox profiles are deferred.'],
       );
+    }
+    if (mode === 'sandbox-persistent') {
+      const conflict = findSandboxLaunchConflict({ port, userDataDir, live });
+      if (conflict) return conflictResponse(conflict);
     }
     const extensionPath = deps.resolveExtensionPath(env);
     if (!extensionPath) {
@@ -367,13 +432,34 @@ export const launchBrowserCore = async (
       ...(target.appId !== undefined ? { appId: target.appId } : {}),
       ...(snapPkg ? { snapPackage: snapPkg } : {}),
     });
-    deps.recordLaunch(result, port);
+    // Named profile: learn which extension connection is this browser so
+    // tools can take extension_id: '<profileName>'. Skipped for manual-guided
+    // launches (the extension is not loaded yet).
+    const connectionId =
+      args.profileName !== undefined &&
+      loadStrategy !== 'manual-guided' &&
+      deps.identifyConnection
+        ? await deps.identifyConnection(port)
+        : null;
+    deps.recordLaunch(
+      result,
+      port,
+      args.profileName !== undefined
+        ? {
+            profileName: args.profileName,
+            ...(connectionId !== null ? { connectionId } : {}),
+          }
+        : undefined,
+    );
     return launchOk(
       result,
       target,
       alternatives,
       args.packaging !== undefined,
       loadStrategy === 'manual-guided' ? { extensionPath } : undefined,
+      args.profileName !== undefined
+        ? { name: args.profileName, connectionId }
+        : undefined,
     );
   }
 
@@ -425,7 +511,14 @@ export const launchBrowserHandler = async (
     resolveExtensionPath,
     readVersion: readTargetBrowserVersion,
     launchSandbox: (input) => launchSandbox(input, defaultSandboxDeps()),
-    recordLaunch: (result, port) =>
+    liveLaunches: async () => {
+      const probe = defaultLaunchDeps().probeDebugPort;
+      const records = getLaunchRegistry().list();
+      const alive = await Promise.all(records.map((r) => probe(r.port)));
+      return records.filter((_, i) => alive[i]);
+    },
+    identifyConnection: identifyConnectionImpl,
+    recordLaunch: (result, port, persona) =>
       getLaunchRegistry().record({
         browser: result.browser,
         profileType: result.profileType,
@@ -435,13 +528,17 @@ export const launchBrowserHandler = async (
         ...(result.userDataDir !== undefined
           ? { userDataDir: result.userDataDir }
           : {}),
+        ...(persona !== undefined ? { profileName: persona.profileName } : {}),
+        ...(persona?.connectionId !== undefined
+          ? { connectionId: persona.connectionId }
+          : {}),
       }),
   });
 
 export const launchBrowserTool: ToolDef<typeof inputSchema> = Object.freeze({
   name: 'pdl_launch_browser',
   description:
-    "Launch or attach to a Chromium-family browser with a live remote-debugging port, for use alongside chrome-devtools-mcp. Modes: mode='existing' (default) targets the user's normal profile and degrades gracefully — (a) port already live → attach; (b) running without a debug port → opens a NEW WINDOW in the existing session (never kills it), attached:false + degradation message; (c) not running → spawns fresh with --remote-debugging-port + --user-data-dir=<your profile>. mode='sandbox-persistent' spawns a dedicated, persistent dev profile at ~/.pwa-debug/profiles/<browser>/ beside your normal browser, with the pwa-debug extension PRELOADED (no reload needed); mode='sandbox-temp' is the same but in a throwaway mkdtemp profile cleaned up on host shutdown. Sandbox modes always work standalone (separate profile → no lock collision) and both pwa-debug + CDP tools are available. Args: browser? (chrome|chromium|edge|brave|vivaldi|opera; defaults to system-default), port? (default 9222), mode?, packaging? (native|snap|flatpak). When the same browser is installed under multiple packagings (e.g. snap AND flatpak chromium), pass packaging to pick one; without it the default preference is native > snap > flatpak and next_steps lists the alternatives so you can re-target. isolateExtensions? (sandbox modes only, default true): true pins the dedicated profile to ONLY the pwa-debug extension (clean room — every other extension is disabled); pass false to let other extensions coexist (pwa-debug still preloads, while extensions already in the persistent profile or Load-unpacked/installed after launch stay enabled) — use this to debug a PWA alongside other extensions or to test your own extension with pwa-debug. existing mode already keeps all your normal-profile extensions. extraArgs? (string[]): extra Chromium startup flags appended after pwa-debug's managed flags — e.g. extraArgs=['--enable-speech-dispatcher'] to enable system TTS/speech-dispatcher, or any other --flag the browser needs at startup. Applied only on a COLD spawn (mode='existing' when the browser isn't already running, or either sandbox mode); they have no effect when attaching to an already-live port or opening a new window in a running session, since startup flags are read once at process start — fully quit the browser (or use a sandbox mode) for them to take effect. Linux is first-class; macOS/Windows deferred. Follow next_steps[] — it carries the chrome-devtools-mcp registration snippet, the profile location, the flatpak onboarding steps, or the degradation guidance.",
+    "Launch or attach to a Chromium-family browser with a live remote-debugging port, for use alongside chrome-devtools-mcp. Modes: mode='existing' (default) targets the user's normal profile and degrades gracefully — (a) port already live → attach; (b) running without a debug port → opens a NEW WINDOW in the existing session (never kills it), attached:false + degradation message; (c) not running → spawns fresh with --remote-debugging-port + --user-data-dir=<your profile>. mode='sandbox-persistent' spawns a dedicated, persistent dev profile at ~/.pwa-debug/profiles/<browser>/ beside your normal browser, with the pwa-debug extension PRELOADED (no reload needed); profileName? (sandbox-persistent only, 1-32 chars [A-Za-z0-9_-]) selects a NAMED persistent profile at ~/.pwa-debug/profiles/named/<browser>/<name>/ instead — one per persona, so several sessions of the SAME browser can run at once (e.g. alice on port 9223, bob on 9224), each with its own logins/storage/SW and its own extension connection (target it by name: extension_id: '<profileName>' on any pwa-debug tool; host_status shows each connection's persona). Each concurrent browser needs its own port: a port held by another managed browser, or a profile already open on another port, is refused with the fix. mode='sandbox-temp' is the same but in a throwaway mkdtemp profile, deleted once its browser has exited (it survives host restarts while the browser runs). Sandbox modes always work standalone (separate profile → no lock collision) and both pwa-debug + CDP tools are available. Args: browser? (chrome|chromium|edge|brave|vivaldi|opera; defaults to system-default), port? (default 9222), mode?, packaging? (native|snap|flatpak). When the same browser is installed under multiple packagings (e.g. snap AND flatpak chromium), pass packaging to pick one; without it the default preference is native > snap > flatpak and next_steps lists the alternatives so you can re-target. isolateExtensions? (sandbox modes only, default true): true pins the dedicated profile to ONLY the pwa-debug extension (clean room — every other extension is disabled); pass false to let other extensions coexist (pwa-debug still preloads, while extensions already in the persistent profile or Load-unpacked/installed after launch stay enabled) — use this to debug a PWA alongside other extensions or to test your own extension with pwa-debug. existing mode already keeps all your normal-profile extensions. extraArgs? (string[]): extra Chromium startup flags appended after pwa-debug's managed flags — e.g. extraArgs=['--enable-speech-dispatcher'] to enable system TTS/speech-dispatcher, or any other --flag the browser needs at startup. Applied only on a COLD spawn (mode='existing' when the browser isn't already running, or either sandbox mode); they have no effect when attaching to an already-live port or opening a new window in a running session, since startup flags are read once at process start — fully quit the browser (or use a sandbox mode) for them to take effect. Linux is first-class; macOS/Windows deferred. Follow next_steps[] — it carries the chrome-devtools-mcp registration snippet, the profile location, the flatpak onboarding steps, or the degradation guidance.",
   inputSchema,
   handler: launchBrowserHandler,
 });

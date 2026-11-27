@@ -47,9 +47,21 @@ export const browserStatusCore = async (
   );
 
   const now = deps.now();
-  const activeExtensions = deps.listConnections().map((c) =>
-    Object.freeze({ ...c, heartbeatAgeMs: now - c.lastSeenAt }),
+  const personaOf = new Map(
+    launches.flatMap((l) =>
+      l.profileName !== undefined && l.connectionId !== undefined
+        ? [[l.connectionId, l.profileName] as const]
+        : [],
+    ),
   );
+  const activeExtensions = deps.listConnections().map((c) => {
+    const persona = personaOf.get(c.extensionId);
+    return Object.freeze({
+      ...c,
+      ...(persona !== undefined ? { persona } : {}),
+      heartbeatAgeMs: now - c.lastSeenAt,
+    });
+  });
 
   const next_steps: string[] = [];
   if (managedLaunches.length === 0) {

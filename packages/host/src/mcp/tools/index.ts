@@ -65,6 +65,8 @@ import { navigateTool, newTabTool } from './navigation.js';
 import { interactionActionTools } from './interaction_actions.js';
 import { createHelpTool } from './help.js';
 import { CDP_TOOLS } from './cdp.js';
+import { nameConnectionTool } from './name_connection.js';
+import { androidLoadExtensionTool } from './android_extension.js';
 import { ANDROID_TOOLS } from './android.js';
 
 // Each per-tool ToolDef<X> is variant-incompatible with ToolDef<ZodRawShape>
@@ -139,7 +141,9 @@ const BASE_TOOLS: readonly ToolDef[] = Object.freeze([
   layoutSweepStatusTool,
   layoutSweepCancelTool,
   ...CDP_TOOLS,
+  nameConnectionTool,
   ...ANDROID_TOOLS,
+  androidLoadExtensionTool,
   ...interactionActionTools,
 ] as unknown as readonly ToolDef[]);
 

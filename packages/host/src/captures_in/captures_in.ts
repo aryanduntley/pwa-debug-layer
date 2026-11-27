@@ -5,6 +5,7 @@ import {
   type RingBufferTailOptions,
 } from '../host_buffers/host_buffers.js';
 import type { IpcEventEnvelope } from '../mcp/ipc/envelope.js';
+import { baseExtensionIdOf } from '../mcp/ipc/connection_id.js';
 
 export type HostCapturedEvent = {
   readonly ts: number;
@@ -374,7 +375,13 @@ export const dispatchCapturesEvent = (
   hooks?: CapturesEventDispatchHooks,
 ): void => {
   if (env.tool !== CAPTURES_EVENT_TOOL) return;
-  if (env.extensionId !== undefined && env.extensionId !== extensionId) {
+  // The extension stamps its bare chrome.runtime.id; the connection id may
+  // carry a per-profile instance suffix (extId#instanceId).
+  if (
+    env.extensionId !== undefined &&
+    env.extensionId !== extensionId &&
+    env.extensionId !== baseExtensionIdOf(extensionId)
+  ) {
     hooks?.onMismatch?.(
       `dispatchCapturesEvent: envelope.extensionId=${env.extensionId} does not match connection.extensionId=${extensionId}; dropping`,
     );

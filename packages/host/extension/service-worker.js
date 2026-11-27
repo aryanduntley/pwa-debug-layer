@@ -549,7 +549,7 @@ const ACTION_TOOL_SPECS = Object.freeze([
     { tool: 'pdl_check', action: 'check', params: [], summary: 'Check a checkbox/radio (idempotent; native click path so onChange fires).' },
     { tool: 'pdl_uncheck', action: 'uncheck', params: [], summary: 'Uncheck a checkbox (idempotent).' },
     { tool: 'pdl_select_option', action: 'selectOption', params: [S('value', false, 'option value'), S('label', false, 'visible option label')], summary: 'Select a <select> option by value or visible label (one required).' },
-    { tool: 'pdl_key_press', action: 'keyPress', params: [S('key', true, "a character or named key e.g. 'Enter','Tab','ArrowDown'")], summary: 'Press a single key on an element.' },
+    { tool: 'pdl_key_press', action: 'keyPress', params: [S('key', true, "a character or named key e.g. 'Enter','Tab','ArrowDown'")], summary: "Press a single key on an element (keydown/keypress/keyup for the page's key handlers). Synthetic key events do NOT perform the browser's default action: Enter does not submit a form (use pdl_submit), Tab does not move focus (use pdl_focus), and a printable key does not insert text (use pdl_type_sequence or pdl_fill)." },
     { tool: 'pdl_type_sequence', action: 'typeSequence', params: [S('value', true, 'string to type char-by-char')], summary: 'Type a string into an editable element char-by-char.' },
     // --- gestures (pointer/touch) ---
     { tool: 'pdl_drag', action: 'drag', params: [N('toX', false, 'destination viewport X'), N('toY', false, 'destination viewport Y'), S('targetSelector', false, 'CSS selector for the drop target (alternative to toX/toY)'), N('steps', false, 'pointermove steps (default 10)'), B('html5', 'also fire the native HTML5 drag/drop sequence with a DataTransfer')], summary: 'Drag the located element to a point (toX/toY) or onto targetSelector; pointer drag + optional HTML5 DnD.' },
@@ -680,6 +680,36 @@ const shouldCaptureEvent = (event, settings) => {
         return false;
     return passesCaptureFilter(event, captureKind, settings['capture.filters']);
 };
+
+/**
+ * Per-profile extension instance id, shared by the extension (which creates
+ * and stores it) and the host (which validates it from the register frame and
+ * keys the connection by it). URL- and log-safe, bounded length, and never
+ * contains the '#' the host uses to join it to the extension id.
+ */
+const INSTANCE_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+const isValidInstanceId = (value) => typeof value === 'string' && INSTANCE_ID_PATTERN.test(value);
+
+/**
+ * The extension <-> host WebSocket link, used when native messaging is not
+ * available (Android Chromium forks such as Bare, or a browser the host is not
+ * installed for). The host listens on 127.0.0.1 at this port; a phone reaches
+ * it through `adb reverse tcp:<port> tcp:<port>`. Both sides import the port
+ * from here so they cannot drift.
+ */
+const WS_LINK_PORT = 47230;
+/** Path the host serves the link on. */
+const WS_LINK_PATH = '/pwa-debug-link';
+/** ws:// URL the extension connects to. */
+const wsLinkUrl = (port = WS_LINK_PORT) => `ws://127.0.0.1:${port}${WS_LINK_PATH}`;
+/**
+ * How often the extension sends a keepalive over the link. An MV3 service
+ * worker stops after ~30s idle; WebSocket traffic resets that timer (Chrome
+ * 116+), while a native-messaging port keeps it alive on its own.
+ */
+const WS_LINK_KEEPALIVE_MS = 20_000;
+/** Event tool name of the keepalive envelope (the host ignores its payload). */
+const WS_LINK_KEEPALIVE_TOOL = 'keepalive';
 
 const DEFAULT_LOAD_TIMEOUT_MS = 10_000;
 /** Active tab id in the last-focused window, or undefined when there is none. */
@@ -2284,6 +2314,167 @@ const createSettingsCache = () => {
     return { getSetting, getAll, applySnapshot, applyChange };
 };
 
+/**
+ * The extension's side of its native-messaging link to the pwa-debug host:
+ * a per-profile instance id (so the host can tell two browser profiles apart
+ * even though both load the extension under the same id), the register frame
+ * that carries it, and the reconnect policy after the port drops.
+ */
+/** chrome.storage.local key holding this profile's instance id. */
+const INSTANCE_ID_STORAGE_KEY = 'pwaDebugInstanceId';
+/** A fresh instance id: 16 hex chars from a random UUID. */
+const generateInstanceId = (randomUuid) => randomUuid().replace(/-/g, '').slice(0, 16);
+/**
+ * This profile's instance id: the stored one, or a new one that is stored for
+ * next time. Never rejects; if storage fails the id still works for this SW
+ * lifetime (the host just sees a new id after the next SW restart).
+ */
+const loadOrCreateInstanceId = async (store, randomUuid) => {
+    try {
+        const existing = await store.read();
+        if (isValidInstanceId(existing))
+            return existing;
+    }
+    catch {
+        // fall through to a new id
+    }
+    const id = generateInstanceId(randomUuid);
+    try {
+        await store.write(id);
+    }
+    catch {
+        // not persisted; still usable now
+    }
+    return id;
+};
+/** The first frame the SW posts after connectNative. */
+const buildRegisterFrame = (extensionId, instanceId) => Object.freeze({ type: 'register', extensionId, instanceId });
+const SETUP_ERROR_PATTERN = /not found|forbidden|access/i;
+/**
+ * True when a disconnect means the native host is not installed or not
+ * allowed for this extension. Retrying cannot fix that; the user has to
+ * register the host first.
+ */
+const isSetupError = (message) => SETUP_ERROR_PATTERN.test(message);
+const RECONNECT_BASE_MS = 1000;
+const RECONNECT_MAX_MS = 30_000;
+/** Delay before reconnect attempt `attempt` (0-based): doubling, capped. */
+const reconnectDelayMs = (attempt) => Math.min(RECONNECT_BASE_MS * 2 ** Math.max(0, attempt), RECONNECT_MAX_MS);
+
+/**
+ * One interface over the two ways the service worker reaches the host:
+ * a native-messaging port (desktop, the host installed) and the WebSocket
+ * link (Android Chromium forks, which refuse native messaging; reached through
+ * adb reverse). The SW speaks the same envelopes over either.
+ */
+/**
+ * Pure: which link to try next after one closed. A native-messaging setup
+ * error (host not installed, or the browser forbids native messaging, as
+ * Android does) switches to the WebSocket link for good; otherwise the same
+ * kind is retried.
+ */
+const nextLinkKind = (closed, reason) => closed === 'native' && isSetupError(reason) ? 'websocket' : closed;
+/**
+ * Native-messaging link. connectNative throwing (no such host) is reported
+ * as an immediate close with that message, like a disconnect.
+ */
+const openNativeLink = (connectNative, lastErrorMessage) => {
+    const closeListeners = [];
+    let port = null;
+    let failure = null;
+    try {
+        port = connectNative();
+    }
+    catch (e) {
+        failure = e.message;
+    }
+    port?.onDisconnect.addListener(() => {
+        const reason = lastErrorMessage();
+        for (const l of closeListeners)
+            l(reason);
+    });
+    return Object.freeze({
+        kind: 'native',
+        post: (msg) => {
+            if (port === null)
+                throw new Error(failure ?? 'native port unavailable');
+            port.postMessage(msg);
+        },
+        onMessage: (l) => port?.onMessage.addListener(l),
+        onClose: (l) => {
+            if (failure !== null) {
+                const reason = failure;
+                queueMicrotask(() => l(reason));
+            }
+            else
+                closeListeners.push(l);
+        },
+    });
+};
+/**
+ * WebSocket link to the host. Messages posted before the socket opens are
+ * queued; while open, a keepalive envelope goes out every
+ * WS_LINK_KEEPALIVE_MS so the MV3 worker is not stopped as idle.
+ */
+const openWebSocketLink = (url, makeSocket) => {
+    const OPEN = 1;
+    const queue = [];
+    const messageListeners = [];
+    const closeListeners = [];
+    let closed = false;
+    let keepalive = null;
+    const ws = makeSocket(url);
+    ws.addEventListener('open', () => {
+        for (const m of queue.splice(0))
+            ws.send(m);
+        keepalive = setInterval(() => {
+            if (ws.readyState === OPEN)
+                ws.send(JSON.stringify({ type: 'event', tool: WS_LINK_KEEPALIVE_TOOL }));
+        }, WS_LINK_KEEPALIVE_MS);
+    });
+    ws.addEventListener('message', (ev) => {
+        let msg;
+        try {
+            msg = JSON.parse(String(ev.data));
+        }
+        catch {
+            return;
+        }
+        for (const l of messageListeners)
+            l(msg);
+    });
+    ws.addEventListener('close', (ev) => {
+        if (closed)
+            return;
+        closed = true;
+        if (keepalive !== null)
+            clearInterval(keepalive);
+        for (const l of closeListeners)
+            l(`websocket closed${ev.code !== undefined ? ` (${ev.code})` : ''}`);
+    });
+    ws.addEventListener('error', () => {
+        // 'close' follows
+    });
+    return Object.freeze({
+        kind: 'websocket',
+        post: (msg) => {
+            if (closed)
+                throw new Error('websocket link closed');
+            const data = JSON.stringify(msg);
+            if (ws.readyState === OPEN)
+                ws.send(data);
+            else
+                queue.push(data);
+        },
+        onMessage: (l) => {
+            messageListeners.push(l);
+        },
+        onClose: (l) => {
+            closeListeners.push(l);
+        },
+    });
+};
+
 const isSettingsEventMessage = (msg) => {
     if (msg === null || typeof msg !== 'object')
         return false;
@@ -2293,6 +2484,15 @@ const isSettingsEventMessage = (msg) => {
 };
 const HOST_NAME = 'com.pwa_debug.host';
 const CAPTURES_EVENT_TOOL = 'captures';
+const chromeInstanceIdStore = Object.freeze({
+    read: async () => {
+        const got = await chrome.storage.local.get(INSTANCE_ID_STORAGE_KEY);
+        return got[INSTANCE_ID_STORAGE_KEY];
+    },
+    write: async (id) => {
+        await chrome.storage.local.set({ [INSTANCE_ID_STORAGE_KEY]: id });
+    },
+});
 const installEventSinkListener = (sink) => {
     chrome.runtime.onMessage.addListener((msg, sender) => {
         if (!isPageEventSwMessage(msg))
@@ -2301,32 +2501,36 @@ const installEventSinkListener = (sink) => {
     });
 };
 const logSetupHint = (extId, errorMessage) => {
-    const reason = errorMessage ? `: ${errorMessage}` : '';
-    console.warn(`[pwa-debug/sw] native host not registered for this extension${reason}\n` +
-        `[pwa-debug/sw] To register, ask Claude (or any MCP client) to call:\n` +
-        `[pwa-debug/sw]   mcp__pwa_debug__host_register_extension { extension_id: "${extId}" }\n` +
-        `[pwa-debug/sw] Then reload this extension at chrome://extensions and the connect will retry.`);
+    console.warn(`[pwa-debug/sw] native messaging unavailable for this extension: ${errorMessage}\n` +
+        `[pwa-debug/sw] Switching to the WebSocket link (${wsLinkUrl()}). On a phone the host maps it with adb reverse.\n` +
+        `[pwa-debug/sw] For native messaging on desktop instead, ask the MCP client to call host_register_extension { extension_id: "${extId}" } and reload this extension.`);
 };
-const connectNativeHost = (sink, portRef, settingsCache) => {
+const openLink = (kind) => kind === 'native'
+    ? openNativeLink(() => chrome.runtime.connectNative(HOST_NAME), () => chrome.runtime.lastError?.message ?? '')
+    : openWebSocketLink(wsLinkUrl(), (url) => new WebSocket(url));
+const connectHost = (sink, portRef, settingsCache, link) => {
     const extId = chrome.runtime.id;
-    console.log(`[pwa-debug/sw] connecting to native host: ${HOST_NAME}`);
-    let port;
-    try {
-        port = chrome.runtime.connectNative(HOST_NAME);
-    }
-    catch (e) {
-        logSetupHint(extId, e.message);
-        return;
-    }
+    console.log(`[pwa-debug/sw] connecting to host over ${link.kind === 'native' ? `native messaging (${HOST_NAME})` : wsLinkUrl()} (instance ${link.instanceId})`);
+    const port = openLink(link.kind);
     portRef.current = port;
-    port.onMessage.addListener((msg) => {
+    // First frame: tells the host which browser profile this is, so it keeps
+    // one connection per profile instead of one per extension id.
+    try {
+        port.post(buildRegisterFrame(extId, link.instanceId));
+    }
+    catch (err) {
+        console.warn('[pwa-debug/sw] register post failed:', err.message);
+    }
+    port.onMessage((msg) => {
+        // Anything from the host proves the link works: reset the backoff.
+        link.attempts = 0;
         if (isSwRequestEnvelope(msg)) {
             routeRequest(msg, { sink }).then((response) => {
                 try {
-                    port.postMessage(response);
+                    port.post(response);
                 }
                 catch (err) {
-                    console.warn('[pwa-debug/sw] postMessage failed:', err.message);
+                    console.warn('[pwa-debug/sw] post failed:', err.message);
                 }
             }, (err) => {
                 console.warn('[pwa-debug/sw] routeRequest rejected (should not happen):', err.message);
@@ -2348,19 +2552,27 @@ const connectNativeHost = (sink, portRef, settingsCache) => {
         }
         console.log('[pwa-debug/sw] from host:', msg);
     });
-    port.onDisconnect.addListener(() => {
-        portRef.current = null;
-        const err = chrome.runtime.lastError;
-        const msg = err?.message ?? '';
-        if (/not found|forbidden|access/i.test(msg)) {
-            logSetupHint(extId, msg);
+    port.onClose((reason) => {
+        if (portRef.current === port)
+            portRef.current = null;
+        const next = nextLinkKind(link.kind, reason);
+        if (next !== link.kind) {
+            logSetupHint(extId, reason);
+            link.kind = next;
+            link.attempts = 0;
+            connectHost(sink, portRef, settingsCache, link);
+            return;
         }
-        else if (msg.length > 0) {
-            console.log('[pwa-debug/sw] native port disconnected:', msg);
-        }
-        else {
-            console.log('[pwa-debug/sw] native port disconnected (clean)');
-        }
+        console.log(`[pwa-debug/sw] ${link.kind} link closed${reason ? `: ${reason}` : ' (clean)'}`);
+        // Host restarted or not running yet: retry with capped backoff. If the SW
+        // is torn down first, the next SW start connects anyway.
+        const delay = reconnectDelayMs(link.attempts);
+        link.attempts += 1;
+        console.log(`[pwa-debug/sw] reconnecting in ${delay}ms`);
+        setTimeout(() => {
+            if (portRef.current === null)
+                connectHost(sink, portRef, settingsCache, link);
+        }, delay);
     });
 };
 const bootstrap = () => {
@@ -2376,7 +2588,7 @@ const bootstrap = () => {
         if (port === null)
             return;
         try {
-            port.postMessage({
+            port.post({
                 type: 'event',
                 tool: CAPTURES_EVENT_TOOL,
                 extensionId,
@@ -2384,7 +2596,7 @@ const bootstrap = () => {
             });
         }
         catch (err) {
-            console.warn('[pwa-debug/sw] event flush postMessage failed:', err.message);
+            console.warn('[pwa-debug/sw] event flush post failed:', err.message);
         }
     };
     const settingsCache = createSettingsCache();
@@ -2399,7 +2611,9 @@ const bootstrap = () => {
     });
     installEventSinkListener(sink);
     createSwLifecycleProducer({ sink });
-    connectNativeHost(sink, portRef, settingsCache);
+    void loadOrCreateInstanceId(chromeInstanceIdStore, () => crypto.randomUUID()).then((instanceId) => {
+        connectHost(sink, portRef, settingsCache, { instanceId, attempts: 0, kind: 'native' });
+    });
 };
 bootstrap();
 

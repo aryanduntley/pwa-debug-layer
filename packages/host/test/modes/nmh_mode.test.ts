@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { extensionIdFromOrigin } from '../../src/modes/nmh_mode.js';
+import { extensionIdFromOrigin, resolveRegistration } from '../../src/modes/nmh_mode.js';
 
 describe('extensionIdFromOrigin', () => {
   it('extracts id from a typical chrome-extension origin', () => {
@@ -32,5 +32,37 @@ describe('extensionIdFromOrigin', () => {
     expect(() => extensionIdFromOrigin('chrome-extension://host:8080/')).toThrow(
       /cannot derive extensionId/,
     );
+  });
+});
+
+describe('resolveRegistration', () => {
+  it('registers without an instance id when no frame arrived', () => {
+    expect(resolveRegistration('ext', null)).toEqual({
+      extensionId: 'ext',
+      consumedFirst: false,
+    });
+  });
+
+  it('does not consume a non-register first frame', () => {
+    expect(
+      resolveRegistration('ext', { type: 'response', requestId: 'r1' }),
+    ).toEqual({ extensionId: 'ext', consumedFirst: false });
+  });
+
+  it('takes the instance id from the extension register frame', () => {
+    expect(
+      resolveRegistration('ext', { type: 'register', extensionId: 'ext', instanceId: 'i1' }),
+    ).toEqual({ extensionId: 'ext', instanceId: 'i1', consumedFirst: true });
+  });
+
+  it('keeps the origin id and warns when the frame claims another id', () => {
+    const r = resolveRegistration('ext', {
+      type: 'register',
+      extensionId: 'spoof',
+      instanceId: 'i1',
+    });
+    expect(r.extensionId).toBe('ext');
+    expect(r.instanceId).toBe('i1');
+    expect(r.warning).toMatch(/spoof/);
   });
 });

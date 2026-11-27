@@ -131,6 +131,22 @@ describe('dispatchCapturesEvent — extensionId validation', () => {
     expect(reg.get('ext-aaa')?.tail('console')).toHaveLength(1);
   });
 
+  it('allows the bare extension id on a per-instance connection (extId#instanceId)', () => {
+    const reg = createCapturesRegistry();
+    const onMismatch = vi.fn();
+    dispatchCapturesEvent(reg, 'ext-aaa#inst1', env({ extensionId: 'ext-aaa' }), { onMismatch });
+    expect(onMismatch).not.toHaveBeenCalled();
+    expect(reg.get('ext-aaa#inst1')?.tail('console')).toHaveLength(1);
+  });
+
+  it('still drops a different extension id on a per-instance connection', () => {
+    const reg = createCapturesRegistry();
+    const onMismatch = vi.fn();
+    dispatchCapturesEvent(reg, 'ext-aaa#inst1', env({ extensionId: 'ext-bbb' }), { onMismatch });
+    expect(onMismatch).toHaveBeenCalledOnce();
+    expect(reg.get('ext-aaa#inst1')).toBeUndefined();
+  });
+
   it('drops + fires onMismatch when envelope.extensionId disagrees with connection', () => {
     const reg = createCapturesRegistry();
     const onMismatch = vi.fn();

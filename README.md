@@ -259,6 +259,30 @@ pdl_android_attach({
 react_tree({ extension_id: "<connectionId>" }), pdl_tap(...), store_get_state(...), console_tail(...), ...
 ```
 
+**The extension itself on a phone (optional).** Android browsers that can load Chrome extensions can run the pwa-debug extension itself, next to (or instead of) the CDP bridge:
+
+| Android browser | Extension | How pwa-debug drives it |
+|---|---|---|
+| **[Bare](https://barebrowser.org/)** (`org.barebrowser`, Chromium "Desktop Android" fork) | ✅ verified (Galaxy S24 Ultra, Bare 2.0.8) | `pdl_android_load_extension`, or CDP via `pdl_android_attach` |
+| Other Chromium forks that support extensions and read Chromium's command-line file | likely ✅, untested | try `pdl_android_load_extension`; CDP works if it exposes a DevTools socket |
+| **Google Chrome** | ❌ no extension system on Android | CDP via `pdl_android_attach` |
+| **Brave** | ❌ no extension support on Android | CDP via `pdl_android_attach` |
+
+The bridge over CDP already gives every tool on any Chromium browser with a DevTools socket; the extension adds capture across all tabs without attaching each one. Android has no native messaging, so the extension talks to the host over a **WebSocket link** on `127.0.0.1:47230` that the phone reaches through `adb reverse` (the host only accepts registered pwa-debug extension origins). One call sets it up with no taps:
+
+```text
+pdl_android_load_extension({ browser: "org.barebrowser", name: "dave" })
+  → copies the extension to the phone, marks the browser as the debug app so it reads
+    /data/local/tmp/chrome-command-line, writes --load-extension there, maps the link port,
+    restarts the browser and waits for the extension to connect → { connectionId, name: "dave" }
+console_tail({ extension_id: "dave" }), pdl_tap(...), pdl_navigate(...), ...
+pdl_android_load_extension({ remove: true })   → unload and clean up
+```
+
+It loads on every start of the browser while the command-line file is there. Stock Chrome on Android has no extension system — use `pdl_android_attach` there. The same WebSocket link also lets a desktop browser connect when the native host is not registered for it.
+
+Testing several people at once? `pdl_name_connection({ name: "bob", connection_id: "<connectionId>" })` lets you target the phone as `extension_id: "bob"` next to desktop personas (see [Several personas at once](#several-personas-at-once)).
+
 Pass `url_contains` instead of `open_url` to attach to a tab that is already open (add `reload: true` when a framework or store hook must exist before the app starts), or `socket: "webview"` / an app package for a debuggable app WebView. `pdl_cdp_targets` / `pdl_cdp_attach` / `pdl_cdp_detach` are the lower-level equivalents for any CDP endpoint (`adb forward tcp:9223 localabstract:chrome_devtools_remote`, then `browser_url: "9223"`).
 
 pwa-debug only removes the adb forwards and reverses **it created**, when the host shuts down. Your capture settings (site allow/block lists, read controls, enabled kinds, filters) apply to phone connections exactly as they do to the extension. When something is missing — adb not installed, phone unauthorized or offline, Chrome not running — the tools' `next_steps` say exactly what to do, and `pdl_check_setup` reports phone readiness alongside the desktop checks.
@@ -273,13 +297,13 @@ Desktop browsers are driven through the extension; the CDP path is for phones.
 
 ## Profile modes
 
-`pdl_launch_browser` takes `mode` (default `existing`), `browser` (defaults to your system-default Chromium browser), and `port` (default `9222`).
+`pdl_launch_browser` takes `mode` (default `existing`), `browser` (defaults to your system-default Chromium browser), `port` (default `9222`), and, for `sandbox-persistent`, an optional `profileName` (see [Several personas at once](#several-personas-at-once)).
 
 | Mode | Profile | When to use |
 |---|---|---|
 | **`existing`** *(default)* | Your normal browser profile | Debugging your real browsing session **with pwa-debug** (your real cookies, extensions, SW/cache state). Degrades gracefully: **(a)** debug port already live → attaches; **(b)** browser running *without* a debug port → opens a new window in the existing session (your extension tools work, `chrome-devtools-mcp` does not); **(c)** browser not running → spawns fresh with your profile. **Modern-Chromium caveat (136+):** Chromium refuses `--remote-debugging-port` on the **default** profile, so on a current browser `existing` mode gives you pwa-debug but **not** a CDP port — the launch reports this (`attached:false`, no false `browserUrl`) and steers you to `sandbox-persistent` for `chrome-devtools-mcp`. |
-| **`sandbox-persistent`** | `~/.pwa-debug/profiles/<browser>/` (persists across restarts) | The **canonical both-tools profile** — a dedicated profile beside your main browser, with its own `--user-data-dir` (so the debug port works on Chromium 136+). The launcher auto-writes the native-messaging manifest into the profile and, on most browsers, **preloads** the pwa-debug extension via `--load-extension`. **Branded-Google-Chrome 142+ caveat:** Chrome removed `--load-extension`, so there the launch brings up the **debug port** (for `chrome-devtools-mcp`) but **not** the extension — it returns a one-time manual *Load unpacked* walkthrough (persists in this profile), or steers you to a non-Google Chromium where preload just works. |
-| **`sandbox-temp`** | a fresh `mktemp` dir (removed on host shutdown) | One-off / CI / clean-state runs. Same as `sandbox-persistent`, but throwaway — so the Chrome-142+ manual-load step won't persist usefully here; prefer a non-Google Chromium for temp runs that need the extension. |
+| **`sandbox-persistent`** | `~/.pwa-debug/profiles/<browser>/` (persists across restarts); with `profileName`, `~/.pwa-debug/profiles/named/<browser>/<name>/` | The **canonical both-tools profile** — a dedicated profile beside your main browser, with its own `--user-data-dir` (so the debug port works on Chromium 136+). The launcher auto-writes the native-messaging manifest into the profile and, on most browsers, **preloads** the pwa-debug extension via `--load-extension`. **Branded-Google-Chrome 142+ caveat:** Chrome removed `--load-extension`, so there the launch brings up the **debug port** (for `chrome-devtools-mcp`) but **not** the extension — it returns a one-time manual *Load unpacked* walkthrough (persists in this profile), or steers you to a non-Google Chromium where preload just works. |
+| **`sandbox-temp`** | a fresh `mktemp` dir (kept while its browser runs, so the browser survives a host restart; deleted once the browser has exited — at the next host start or shutdown — or at once by `pdl_close_browser` `session: "discard"`) | One-off / CI / clean-state runs. Same as `sandbox-persistent`, but throwaway — so the Chrome-142+ manual-load step won't persist usefully here; prefer a non-Google Chromium for temp runs that need the extension. |
 
 **Extension preload depends on the browser brand + version** (the launcher detects it from `--version` and adapts):
 
@@ -291,6 +315,28 @@ Desktop browsers are driven through the extension; the CDP path is for phones.
 | **Google Chrome ≥ 142** | ❌ removed — launcher omits the dead flag and guides a one-time manual *Load unpacked* (or use Brave/Chromium) |
 
 **Recommended coexistence setup:** `sandbox-persistent` on a **non-Google Chromium** (e.g. Brave or Chromium). That single profile gets the extension preloaded **and** a live debug port, so pwa-debug and `chrome-devtools-mcp` drive the same browser with zero manual steps.
+
+## Several personas at once
+
+To test a PWA as different people interacting — a sender and a receiver, a buyer and a seller, an admin and a member — run one browser per persona. Each gets its own profile (cookies, logins, service worker, IndexedDB) and its own connection to the host, and every tool can be pointed at one persona by name. There is no fixed limit on the number of personas; each needs its own name and port (and a few hundred MB of RAM).
+
+```text
+pdl_launch_browser({ browser: "brave", mode: "sandbox-persistent", profileName: "alice", port: 9223 })
+pdl_launch_browser({ browser: "brave", mode: "sandbox-persistent", profileName: "bob",   port: 9224 })
+
+pdl_navigate({ extension_id: "alice", url: "http://localhost:5173" })
+pdl_fill({ extension_id: "alice", selector: "#message", value: "hi Bob" })
+pdl_submit({ extension_id: "alice", selector: "#message" })
+console_tail({ extension_id: "bob" })          → what Bob's page logged when it arrived
+network_tail({ extension_id: "alice" })        → only Alice's requests
+```
+
+- **Named profiles** live at `~/.pwa-debug/profiles/named/<browser>/<name>/` and persist across browser and host restarts, so each persona stays logged in. Names are 1–32 characters of `A-Z a-z 0-9 _ -`.
+- **Targeting:** `extension_id` accepts an exact connection id, a persona name, or a bare extension id when only one profile has it. With several connections and no `extension_id`, calls refuse rather than guess.
+- **Each browser is its own connection** (`<extensionId>#<instanceId>` in `host_status`, shown with its persona name). Browsers no longer replace each other's connection, and after a host restart each extension reconnects by itself within a few seconds.
+- **Launch guards:** a launch is refused when its port is already held by another managed browser, or when the profile is already open on another port; the error says what to do instead.
+- **Phones and other connections:** `pdl_name_connection({ name: "carol", connection_id: "cdp:…" })` names any live connection — an Android phone tab from `pdl_android_attach`, the extension in a phone browser from `pdl_android_load_extension`, a page attached with `pdl_cdp_attach`, or your existing profile — so a desktop persona and a real phone can talk to each other, both targeted by name. Names of extension connections survive a host restart but expire after 24 hours without the connection being seen, so new test runs start clean; names of CDP connections last for the host session (a re-attached phone tab gets a new id — name it again).
+- **Try it locally:** `node examples/multi-persona-chat/server.mjs` starts a dependency-free chat on `http://127.0.0.1:5180/`; open `/?as=alice` and `/?as=bob` in two personas and send messages between them.
 
 ## Browser support matrix
 
@@ -396,8 +442,9 @@ The server also sends MCP `instructions` on connect: a short orientation the cli
 
 | Tool | Purpose |
 |---|---|
-| `pdl_launch_browser({ browser?, port?, mode? })` | Launch/attach a Chromium browser with a live debug port. `mode`: `existing` (default), `sandbox-persistent`, `sandbox-temp`. Returns `browserUrl` for `chrome-devtools-mcp`. |
-| `pdl_browser_status` | Managed launches (browser, profile mode, port, pid) with live debug-port re-probe + extension SW heartbeat. |
+| `pdl_launch_browser({ browser?, port?, mode?, profileName? })` | Launch/attach a Chromium browser with a live debug port. `mode`: `existing` (default), `sandbox-persistent`, `sandbox-temp`; `profileName` gives a sandbox-persistent persona its own named profile, targetable as `extension_id: "<name>"`. Returns `browserUrl` for `chrome-devtools-mcp`. |
+| `pdl_name_connection({ name, connection_id?, remove? })` | Name any live connection (phone tab, phone extension, attached page, existing profile) so tools accept `extension_id: "<name>"`. Extension-connection names survive a host restart and expire after 24h unseen; CDP names last for the session. |
+| `pdl_browser_status` | Managed launches (browser, profile mode, port, pid, persona) with live debug-port re-probe + each extension connection's heartbeat and persona name. |
 
 ### Capture, evaluate, replay
 
@@ -479,7 +526,7 @@ Framework-agnostic native-event sequences dispatched so React/Vue/etc. delegated
 |---|---|
 | `pdl_click` / `pdl_dblclick` / `pdl_hover` | Pointer interactions. |
 | `pdl_fill` / `pdl_submit` / `pdl_select_option` / `pdl_uncheck` | Form interactions. |
-| `pdl_focus` / `pdl_blur` / `pdl_key_press` / `pdl_type_sequence` | Focus + keyboard. |
+| `pdl_focus` / `pdl_blur` / `pdl_key_press` / `pdl_type_sequence` | Focus + keyboard. A synthetic key press runs the page's key handlers but not the browser's default action: Enter does not submit (use `pdl_submit`), Tab does not move focus (`pdl_focus`), and a character is not inserted (`pdl_type_sequence` / `pdl_fill`). |
 | `pdl_drag` / `pdl_scroll` / `pdl_swipe` / `pdl_tap` / `pdl_double_tap` / `pdl_long_press` / `pdl_pinch` | Touch/gesture primitives (direction/distance/duration/steps model — no hand-built coordinates). |
 
 ### Android phones (adb + CDP)
@@ -488,7 +535,10 @@ Framework-agnostic native-event sequences dispatched so React/Vue/etc. delegated
 |---|---|
 | `pdl_android_devices` | Phones over adb with authorization state, model, and DevTools sockets (Chrome, other Chromium browsers, debuggable WebViews by package). |
 | `pdl_android_attach({ open_url?, url_contains?, target_id?, reload?, reverse_ports?, serial?, socket? })` | One call: find the phone, map dev-server ports, forward the browser socket, attach or open a tab. Returns the connection id to pass as `extension_id`. |
+| `pdl_android_load_extension({ browser?, name?, remove?, serial?, wait_ms? })` | Load the pwa-debug extension into an extension-capable Android browser (e.g. Bare) over adb with no taps; it connects over the WebSocket link. `remove: true` unloads it. |
 | `pdl_cdp_targets` / `pdl_cdp_attach` / `pdl_cdp_detach` | The same over any CDP endpoint you have forwarded yourself. |
+
+To use a phone as one of several personas, name its connection with `pdl_name_connection` (see [Several personas at once](#several-personas-at-once)).
 
 ### Library popups
 

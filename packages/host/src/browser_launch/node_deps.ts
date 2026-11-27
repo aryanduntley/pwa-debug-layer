@@ -2,7 +2,7 @@
  * The impure edge: real LaunchDeps backed by fetch + node:child_process.
  * Isolated from all decision logic so launch_existing stays pure + testable.
  */
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import {
   existsSync,
   mkdirSync,
@@ -11,6 +11,7 @@ import {
   readdirSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { cp } from 'node:fs/promises';
@@ -30,6 +31,8 @@ import {
   TEMP_PROFILE_PREFIX,
   createTempCleanupRegistry,
   filterTempProfileNames,
+  selectReclaimableTempProfiles,
+  type LingeringTempProfile,
   type TempCleanupRegistry,
 } from './cleanup.js';
 import {
@@ -54,7 +57,13 @@ import {
   profilePreferencesPath,
   type ProfilePreferences,
 } from './profile_seed.js';
-import { extensionSwWsUrl } from './extension_refresh.js';
+import {
+  INSTANCE_PROBE_EXPRESSION,
+  extensionSwWsUrl,
+  extensionSwWsUrls,
+  parseInstanceProbe,
+} from './extension_refresh.js';
+import { connectionIdOf } from '../mcp/ipc/connection_id.js';
 import type { DiscoveredBrowser } from '../browser_discovery/types.js';
 import {
   snapPackageForBrowser,
@@ -149,6 +158,7 @@ export const resolveSandboxProfileDir = (
   mode: SandboxMode,
   packaging: Packaging,
   env: SandboxEnv,
+  profileName?: string,
 ): string | null => {
   if (packaging === 'snap') {
     const pkg = snapPackageForBrowser(browser);
@@ -157,27 +167,79 @@ export const resolveSandboxProfileDir = (
       const common = join(env.HOME, 'snap', pkg, 'common');
       return mkdtempSync(join(common, TEMP_PROFILE_PREFIX));
     }
-    return snapSandboxProfileDir(pkg, env);
+    return snapSandboxProfileDir(pkg, env, profileName);
   }
   return mode === 'sandbox-temp'
     ? makeTempProfileDir()
-    : persistentProfileDir(browser, env);
+    : persistentProfileDir(browser, env, profileName);
 };
 
 /**
- * Absolute paths of sandbox-temp profile dirs lingering under os.tmpdir() from
- * a previous run. Graceful shutdown removes its own, so any survivors imply a
- * crash/SIGKILL. Warn-only at boot: mkdtemp names don't identify the owning
- * host process, so auto-removal could delete a concurrently-running host's
- * active profile. Never throws (a missing/unreadable tmpdir yields []).
+ * True while some running process (the browser and its children) still has
+ * the profile dir on its command line. Synchronous twin of
+ * profileDirReferenced for the exit handler, which cannot await. pgrep exits
+ * 1 when nothing matches; any failure (no pgrep, e.g. Windows) → false.
  */
-export const findLingeringTempProfiles = (): readonly string[] => {
+const profileDirReferencedSync = (dir: string): boolean => {
+  try {
+    return execFileSync('pgrep', ['-f', escapeForPgrep(dir)], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim().length > 0;
+  } catch {
+    return false;
+  }
+};
+
+const listLingeringTempProfiles = (): readonly LingeringTempProfile[] => {
   try {
     const base = tmpdir();
-    return filterTempProfileNames(readdirSync(base)).map((n) => join(base, n));
+    const now = Date.now();
+    return filterTempProfileNames(readdirSync(base)).flatMap((n) => {
+      const dir = join(base, n);
+      try {
+        const st = statSync(dir);
+        if (!st.isDirectory()) return [];
+        return [{ dir, ageMs: now - st.mtimeMs, inUse: profileDirReferencedSync(dir) }];
+      } catch {
+        return [];
+      }
+    });
   } catch {
     return [];
   }
+};
+
+export type TempReclaimReport = {
+  readonly removed: readonly string[];
+  /** Lingering dirs left alone: a browser still holds them, or too new. */
+  readonly kept: readonly string[];
+};
+
+/**
+ * Boot-time sweep of sandbox-temp dirs from earlier hosts: delete those no
+ * process holds any more (their browser has exited) once past the grace
+ * period; keep the rest, including ones a browser that outlived its host is
+ * still using. Never throws.
+ */
+export const reclaimLingeringTempProfiles = (): TempReclaimReport => {
+  const entries = listLingeringTempProfiles();
+  const reclaimable = new Set(selectReclaimableTempProfiles(entries));
+  const removed: string[] = [];
+  const kept: string[] = [];
+  for (const e of entries) {
+    if (!reclaimable.has(e.dir)) {
+      kept.push(e.dir);
+      continue;
+    }
+    try {
+      rmSync(e.dir, { recursive: true, force: true });
+      removed.push(e.dir);
+    } catch {
+      kept.push(e.dir);
+    }
+  }
+  return Object.freeze({ removed: Object.freeze(removed), kept: Object.freeze(kept) });
 };
 
 // Lazy module-singleton temp-cleanup registry: created on first sandbox-temp
@@ -188,6 +250,8 @@ const getTempRegistry = (): TempCleanupRegistry => {
   if (tempRegistry) return tempRegistry;
   const registry = createTempCleanupRegistry({
     removeDir: (dir) => rmSync(dir, { recursive: true, force: true }),
+    // A browser that outlives the host keeps its profile (it is detached).
+    isInUse: profileDirReferencedSync,
   });
   const onSignal = (): void => {
     registry.cleanupAll();
@@ -402,6 +466,80 @@ const refreshExtensionImpl = async (port: number): Promise<boolean> => {
     await sleep(REFRESH_POLL_INTERVAL_MS);
   }
   return false;
+};
+
+/**
+ * Evaluate `expression` (awaiting a returned promise) in a CDP target and
+ * resolve its returnByValue result; undefined on error, exception or timeout.
+ * Uses Node's global WebSocket (Node >= 22).
+ */
+const cdpEvaluateValue = (wsUrl: string, expression: string): Promise<unknown> =>
+  new Promise((resolveP) => {
+    let settled = false;
+    let ws: WebSocket | null = null;
+    const finish = (v: unknown): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        ws?.close();
+      } catch {
+        /* ignore */
+      }
+      resolveP(v);
+    };
+    const timer = setTimeout(() => finish(undefined), 2000);
+    try {
+      ws = new WebSocket(wsUrl);
+      ws.addEventListener('open', () => {
+        ws?.send(
+          JSON.stringify({
+            id: 1,
+            method: 'Runtime.evaluate',
+            params: { expression, awaitPromise: true, returnByValue: true },
+          }),
+        );
+      });
+      ws.addEventListener('message', (ev: MessageEvent) => {
+        try {
+          const msg = JSON.parse(String(ev.data)) as {
+            id?: number;
+            result?: { result?: { value?: unknown }; exceptionDetails?: unknown };
+          };
+          if (msg.id !== 1) return;
+          finish(msg.result?.exceptionDetails ? undefined : msg.result?.result?.value);
+        } catch {
+          finish(undefined);
+        }
+      });
+      ws.addEventListener('close', () => finish(undefined));
+      ws.addEventListener('error', () => finish(undefined));
+    } catch {
+      finish(undefined);
+    }
+  });
+
+const IDENTIFY_POLL_ATTEMPTS = 20;
+const IDENTIFY_POLL_INTERVAL_MS = 300;
+
+/**
+ * The pwa-debug extension connection id (extId#instanceId) of the browser on
+ * a debug port, read from its service worker's chrome.storage over CDP. Polls
+ * while the port binds and the worker creates its instance id (~6s max);
+ * probes every extension worker, since other extensions may run beside ours.
+ * Null when none answered in time. Never throws.
+ */
+export const identifyConnectionImpl = async (port: number): Promise<string | null> => {
+  for (let i = 0; i < IDENTIFY_POLL_ATTEMPTS; i += 1) {
+    for (const wsUrl of extensionSwWsUrls(await fetchCdpTargets(port))) {
+      const probe = parseInstanceProbe(
+        await cdpEvaluateValue(wsUrl, INSTANCE_PROBE_EXPRESSION),
+      );
+      if (probe) return connectionIdOf(probe.extensionId, probe.instanceId);
+    }
+    await sleep(IDENTIFY_POLL_INTERVAL_MS);
+  }
+  return null;
 };
 
 /** Production LaunchSandboxDeps: probe + spawn reused, temp dirs auto-tracked. */

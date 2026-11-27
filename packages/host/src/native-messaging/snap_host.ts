@@ -55,10 +55,15 @@ export const snapPackageForBrowser = (browser: BrowserName): string | null =>
 export const snapSandboxProfileDir = (
   snapPackage: string,
   env: SnapHostEnv,
-): string | null =>
-  env.HOME
-    ? join(env.HOME, 'snap', snapPackage, 'common', 'pwa-debug-profile')
-    : null;
+  profileName?: string,
+): string | null => {
+  if (!env.HOME) return null;
+  const common = join(env.HOME, 'snap', snapPackage, 'common');
+  // Named profiles: ~/snap/<pkg>/common/pwa-debug-profiles/<name>.
+  return profileName === undefined
+    ? join(common, 'pwa-debug-profile')
+    : join(common, 'pwa-debug-profiles', profileName);
+};
 
 /** Absolute path of the per-snap IPC socket (under the snap-common host dir). */
 export const snapSocketPath = (

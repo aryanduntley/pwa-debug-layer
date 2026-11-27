@@ -235,3 +235,13 @@ export {
 } from './layout_sweep/plan.js';
 
 export { normalizeSignature, groupKey, groupFindings, summarizeFindings, capGroups } from './layout_sweep/group.js';
+
+export { isValidInstanceId } from './instance_id.js';
+
+export {
+  WS_LINK_PORT,
+  WS_LINK_PATH,
+  WS_LINK_KEEPALIVE_MS,
+  WS_LINK_KEEPALIVE_TOOL,
+  wsLinkUrl,
+} from './ws_link.js';

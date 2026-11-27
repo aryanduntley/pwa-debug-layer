@@ -12,6 +12,21 @@ describe('parseIpcEnvelope — register', () => {
     expect(env).toEqual({ type: 'register', extensionId: 'abc' });
   });
 
+  it('keeps a valid register.instanceId', () => {
+    expect(
+      parseIpcEnvelope({ type: 'register', extensionId: 'abc', instanceId: 'a1_B-2' }),
+    ).toEqual({ type: 'register', extensionId: 'abc', instanceId: 'a1_B-2' });
+  });
+
+  it('rejects an invalid register.instanceId', () => {
+    expect(() =>
+      parseIpcEnvelope({ type: 'register', extensionId: 'abc', instanceId: 'has space' }),
+    ).toThrow(/instanceId/);
+    expect(() =>
+      parseIpcEnvelope({ type: 'register', extensionId: 'abc', instanceId: 7 }),
+    ).toThrow(/instanceId/);
+  });
+
   it('rejects register with non-string extensionId', () => {
     expect(() => parseIpcEnvelope({ type: 'register', extensionId: 42 })).toThrow(
       /register\.extensionId/,

@@ -29,6 +29,7 @@ const waitFor = async (
 const connectAndRegister = async (
   socketPath: string,
   extensionId: string,
+  instanceId?: string,
 ): Promise<{
   socket: Socket;
   receive: () => Promise<IpcEnvelope>;
@@ -45,7 +46,11 @@ const connectAndRegister = async (
     inbox.push(...reader.push(chunk));
   });
   socket.write(
-    encodeIpcEnvelope({ type: 'register', extensionId }),
+    encodeIpcEnvelope({
+      type: 'register',
+      extensionId,
+      ...(instanceId !== undefined && { instanceId }),
+    }),
   );
   return {
     socket,
@@ -259,6 +264,40 @@ describe('createIpcServer', () => {
     expect(server.listConnections()).toHaveLength(1);
     expect(server.listConnections()[0]?.extensionId).toBe('ext-a');
     second.socket.destroy();
+  });
+
+  it('keeps one connection per instanceId for the same extension id', async () => {
+    server = await createIpcServer({ socketPath });
+    const alice = await connectAndRegister(socketPath, 'ext-a', 'alice1');
+    const bob = await connectAndRegister(socketPath, 'ext-a', 'bob2');
+    await waitFor(() => server!.listConnections().length === 2);
+    const ids = server.listConnections().map((c) => c.extensionId).sort();
+    expect(ids).toEqual(['ext-a#alice1', 'ext-a#bob2']);
+    expect(
+      server.listConnections().find((c) => c.extensionId === 'ext-a#bob2')
+        ?.instanceId,
+    ).toBe('bob2');
+    // each connection is addressable on its own
+    expect(
+      server.sendTo('ext-a#alice1', { type: 'event', tool: 'ping' }).ok,
+    ).toBe(true);
+    expect((await alice.receive()).type).toBe('event');
+    expect(bob.receiveAll()).toEqual([]);
+    alice.socket.destroy();
+    bob.socket.destroy();
+  });
+
+  it('replaces only the matching instance on re-register', async () => {
+    server = await createIpcServer({ socketPath });
+    const alice = await connectAndRegister(socketPath, 'ext-a', 'alice1');
+    const bob = await connectAndRegister(socketPath, 'ext-a', 'bob2');
+    await waitFor(() => server!.listConnections().length === 2);
+    const alice2 = await connectAndRegister(socketPath, 'ext-a', 'alice1');
+    await waitFor(() => alice.socket.destroyed);
+    expect(server.listConnections()).toHaveLength(2);
+    expect(bob.socket.destroyed).toBe(false);
+    alice2.socket.destroy();
+    bob.socket.destroy();
   });
 
   it('destroys sockets that send envelopes before register', async () => {

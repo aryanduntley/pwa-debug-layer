@@ -11,7 +11,8 @@ import type { SettingsStore } from '../host_settings/host_settings.js';
 export type CdpControl = Pick<CdpTransport, 'attach' | 'detach' | 'targets' | 'pageEndpoint'>;
 
 /** Phone discovery + attach over adb (absent in tests that do not need it). */
-export type AndroidControl = Pick<AndroidBridge, 'devices' | 'attach'>;
+export type AndroidControl = Pick<AndroidBridge, 'devices' | 'attach'> &
+  Partial<Pick<AndroidBridge, 'provisionExtension'>>;
 
 export type ToolContext = Readonly<{
   /** Every live connection (extension NMH + CDP); IpcServer-shaped. */
@@ -21,6 +22,29 @@ export type ToolContext = Readonly<{
   settingsStore: SettingsStore;
   cdp?: CdpControl;
   android?: AndroidControl;
+  /** Named-profile launches, so tools accept extension_id: '<profileName>'. */
+  personas?: () => readonly PersonaBinding[];
+  /** Re-learn a persona's connection id in the background (lookup miss). */
+  relearnPersona?: (port: number) => void;
+  /** pdl_name_connection: bind / drop a host-session name for a connection. */
+  nameConnection?: (name: string, connectionId: string) => void;
+  unnameConnection?: (name: string) => boolean;
+  /** Drop names pointing at these connections (their extension was unloaded). */
+  dropNamesFor?: (connectionIds: readonly string[]) => void;
+}>;
+
+/**
+ * A persona name and the connection behind it. source 'launch': a named
+ * sandbox-persistent launch (port set; connection id learned over CDP).
+ * source 'named': pdl_name_connection bound it to a connection directly
+ * (no port; browser holds the connection kind).
+ */
+export type PersonaBinding = Readonly<{
+  name: string;
+  browser: string;
+  port?: number;
+  connectionId?: string;
+  source?: 'launch' | 'named';
 }>;
 
 export type ToolResponse = Readonly<{

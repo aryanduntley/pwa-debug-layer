@@ -4,6 +4,7 @@ import {
   classifyAdbFailure,
   parseDevices,
   parseDevtoolsSockets,
+  parseForegroundPackage,
   parseForwards,
   type AdbDevice,
   type AdbFailureKind,
@@ -55,7 +56,7 @@ const packageForPid = async (adb: AdbContext, serial: string, pid: number): Prom
   return name !== undefined && name !== '' ? name : undefined;
 };
 
-/** DevTools sockets on a device; WebView sockets get their app package. */
+/** DevTools sockets on a device; sockets named by pid get their app package. */
 export const listSockets = async (
   adb: AdbContext,
   serial: string,
@@ -65,12 +66,25 @@ export const listSockets = async (
   const sockets = parseDevtoolsSockets(r.value);
   const resolved = await Promise.all(
     sockets.map(async (s) => {
-      if (s.kind !== 'webview' || s.pid === undefined) return s;
+      if (s.package !== undefined || s.pid === undefined) return s;
       const pkg = await packageForPid(adb, serial, s.pid);
       return pkg !== undefined ? Object.freeze({ ...s, package: pkg }) : s;
     }),
   );
   return ok(Object.freeze(resolved));
+};
+
+/** Run one adb command against a device (`adb -s <serial> <args…>`). */
+export const runOnDevice = (
+  adb: AdbContext,
+  serial: string,
+  args: readonly string[],
+): Promise<AdbResult<string>> => run(adb, ['-s', serial, ...args]);
+
+/** The package of the phone's foreground app, or null when it cannot be read. */
+export const foregroundPackage = async (adb: AdbContext, serial: string): Promise<string | null> => {
+  const r = await run(adb, ['-s', serial, 'shell', 'dumpsys', 'activity', 'activities']);
+  return r.ok ? parseForegroundPackage(r.value) : null;
 };
 
 /**

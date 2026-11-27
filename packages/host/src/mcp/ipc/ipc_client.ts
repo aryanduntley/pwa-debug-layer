@@ -9,6 +9,8 @@ import type { IpcSendResult } from './ipc_server.js';
 export type IpcClientOptions = {
   readonly socketPath: string;
   readonly extensionId: string;
+  /** Per-profile instance id forwarded in the register frame (optional). */
+  readonly instanceId?: string;
   readonly onEnvelope: (env: IpcEnvelope) => void;
   readonly onClose?: (hadError: boolean) => void;
 };
@@ -38,7 +40,11 @@ export const createIpcClient = async (
   });
 
   socket.write(
-    encodeIpcEnvelope({ type: 'register', extensionId: opts.extensionId }),
+    encodeIpcEnvelope({
+      type: 'register',
+      extensionId: opts.extensionId,
+      ...(opts.instanceId !== undefined && { instanceId: opts.instanceId }),
+    }),
   );
 
   socket.on('data', (chunk: Buffer) => {

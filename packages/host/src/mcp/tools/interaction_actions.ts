@@ -117,12 +117,34 @@ export const makeActionHandler =
     const nextSteps: string[] = [
       'located: { describedBy, matchCount } — the resolved target. action: an ActionResult { acted, defaultPrevented?, detail? }. If matchCount>1 the first match was used unless nth was given.',
     ];
+    if (spec.action === 'keyPress') {
+      const hint = keyPressHint(String(args['key'] ?? ''));
+      if (hint !== null) nextSteps.push(hint);
+    }
     const acted = (response.payload as { action?: { acted?: unknown } }).action?.acted;
     if (acted === false) {
       nextSteps.push('action.acted=false — the element was found but the action could not be applied (wrong element type for this action). Check the target.');
     }
     return okResponse(data, nextSteps);
   };
+
+/**
+ * What a synthetic key press does NOT do. Script-dispatched key events are
+ * untrusted, so the browser skips its default action: only the page's own key
+ * handlers run. Null for keys without such a default worth flagging.
+ */
+export const keyPressHint = (key: string): string | null => {
+  if (key === 'Enter') {
+    return "Only the page's key handlers saw this Enter: a synthetic Enter does not submit a form. If the form should have been sent, call pdl_submit on the field (requestSubmit, the same as a real Enter).";
+  }
+  if (key === 'Tab') {
+    return 'A synthetic Tab does not move focus. Use pdl_focus on the next element.';
+  }
+  if ([...key].length === 1) {
+    return 'A synthetic key press does not insert text into the field. Use pdl_type_sequence (per-character events + value) or pdl_fill.';
+  }
+  return null;
+};
 
 export const interactionActionTools: readonly ToolDef[] = Object.freeze(
   ACTION_TOOL_SPECS.map((spec) => {

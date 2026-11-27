@@ -80,6 +80,10 @@ const classifySocket = (socket: string): DevtoolsSocket => {
   }
   const webview = /^webview_devtools_remote_(\d+)$/.exec(socket);
   if (webview) return Object.freeze({ socket, kind: 'webview', pid: Number(webview[1]) });
+  // Chromium forks (Bare, Kiwi-style builds, …) name theirs
+  // chrome_devtools_remote_<pid>; the package is resolved from the pid.
+  const withPid = /^.+_devtools_remote_(\d+)$/.exec(socket);
+  if (withPid) return Object.freeze({ socket, kind: 'browser', pid: Number(withPid[1]) });
   const pkg = /^(.+)_devtools_remote$/.exec(socket)?.[1];
   return Object.freeze({ socket, kind: 'browser', ...(pkg !== undefined ? { package: pkg } : {}) });
 };
@@ -137,4 +141,15 @@ export const adbPathCandidates = (
     platform === 'win32' && env['LOCALAPPDATA'] ? join(env['LOCALAPPDATA'], 'Android', 'Sdk') : undefined,
   ].filter((r): r is string => typeof r === 'string' && r !== '');
   return Object.freeze([...new Set(roots.map((r) => join(r, 'platform-tools', exe)))]);
+};
+
+/**
+ * `dumpsys activity activities` -> the package of the app in the foreground
+ * (topResumedActivity, or mResumedActivity on older Android), or null.
+ */
+export const parseForegroundPackage = (stdout: string): string | null => {
+  const m =
+    /topResumedActivity=ActivityRecord\{\S+ \S+ ([A-Za-z0-9_.]+)\//.exec(stdout) ??
+    /mResumedActivity: ActivityRecord\{\S+ \S+ ([A-Za-z0-9_.]+)\//.exec(stdout);
+  return m?.[1] ?? null;
 };

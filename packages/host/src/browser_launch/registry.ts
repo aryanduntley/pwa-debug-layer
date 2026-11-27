@@ -20,6 +20,13 @@ export type LaunchRecord = {
   readonly pid: number | null;
   readonly browserUrl: string | null;
   readonly userDataDir?: string;
+  /** Named sandbox-persistent profile (persona), when launched with one. */
+  readonly profileName?: string;
+  /**
+   * That browser's extension connection id (extId#instanceId), read from its
+   * service worker over CDP after launch. Stable for the profile's lifetime.
+   */
+  readonly connectionId?: string;
   readonly launchedAt: number;
 };
 
@@ -28,6 +35,8 @@ export type LaunchRegistry = {
   readonly list: () => readonly LaunchRecord[];
   /** Drop the launch on `port` (after pdl_close_browser stops/detaches it). */
   readonly remove: (port: number) => void;
+  /** Attach the learned connection id to the launch on `port` (no-op if none). */
+  readonly setConnectionId: (port: number, connectionId: string) => void;
 };
 
 const BROWSERS: readonly BrowserName[] = [
@@ -52,8 +61,28 @@ const PROFILE_TYPES: readonly LaunchProfileType[] = [
 export const mergeLaunch = (
   records: readonly LaunchRecord[],
   rec: LaunchRecord,
-): readonly LaunchRecord[] =>
-  Object.freeze([...records.filter((r) => r.port !== rec.port), rec]);
+): readonly LaunchRecord[] => {
+  const prior = records.find((r) => r.port === rec.port);
+  // Re-attaching to the SAME profile on the same port (pid null: nothing was
+  // spawned) is still the browser we launched earlier: keep its pid so
+  // pdl_close_browser can still terminate it, and its learned connection id
+  // when this attach did not learn one.
+  const sameProfile =
+    prior !== undefined &&
+    rec.userDataDir !== undefined &&
+    prior.userDataDir === rec.userDataDir;
+  const merged: LaunchRecord =
+    sameProfile && rec.pid === null
+      ? Object.freeze({
+          ...rec,
+          pid: prior.pid,
+          ...(rec.connectionId === undefined && prior.connectionId !== undefined
+            ? { connectionId: prior.connectionId }
+            : {}),
+        })
+      : rec;
+  return Object.freeze([...records.filter((r) => r.port !== rec.port), merged]);
+};
 
 /** Drop the record for `port` (port is the unique key — see mergeLaunch). */
 export const removeLaunch = (
@@ -61,6 +90,45 @@ export const removeLaunch = (
   port: number,
 ): readonly LaunchRecord[] =>
   Object.freeze(records.filter((r) => r.port !== port));
+
+/** A named-profile launch as a persona binding (name → port/connection). */
+export type NamedLaunch = {
+  readonly name: string;
+  readonly browser: BrowserName;
+  readonly port: number;
+  readonly connectionId?: string;
+};
+
+/** The launches started with a profileName, as persona bindings. */
+export const namedLaunches = (
+  records: readonly LaunchRecord[],
+): readonly NamedLaunch[] =>
+  Object.freeze(
+    records.flatMap((r) =>
+      r.profileName === undefined
+        ? []
+        : [
+            Object.freeze({
+              name: r.profileName,
+              browser: r.browser,
+              port: r.port,
+              ...(r.connectionId !== undefined ? { connectionId: r.connectionId } : {}),
+            }),
+          ],
+    ),
+  );
+
+/** Set connectionId on the record for `port`, leaving the others untouched. */
+export const withConnectionId = (
+  records: readonly LaunchRecord[],
+  port: number,
+  connectionId: string,
+): readonly LaunchRecord[] =>
+  Object.freeze(
+    records.map((r) =>
+      r.port === port ? Object.freeze({ ...r, connectionId }) : r,
+    ),
+  );
 
 /**
  * Validate persisted JSON back into LaunchRecords, dropping malformed entries
@@ -79,6 +147,8 @@ export const parseLaunchRecords = (raw: unknown): readonly LaunchRecord[] => {
     const pid = o['pid'];
     const browserUrl = o['browserUrl'];
     const userDataDir = o['userDataDir'];
+    const profileName = o['profileName'];
+    const connectionId = o['connectionId'];
     out.push(
       Object.freeze({
         browser: o['browser'] as BrowserName,
@@ -87,6 +157,8 @@ export const parseLaunchRecords = (raw: unknown): readonly LaunchRecord[] => {
         pid: typeof pid === 'number' ? pid : null,
         browserUrl: typeof browserUrl === 'string' ? browserUrl : null,
         ...(typeof userDataDir === 'string' ? { userDataDir } : {}),
+        ...(typeof profileName === 'string' ? { profileName } : {}),
+        ...(typeof connectionId === 'string' ? { connectionId } : {}),
         launchedAt: o['launchedAt'],
       }),
     );
@@ -113,6 +185,10 @@ export const createLaunchRegistry = (deps: {
     list: () => Object.freeze([...records]),
     remove: (port) => {
       records = removeLaunch(records, port);
+      deps.persist?.(records);
+    },
+    setConnectionId: (port, connectionId) => {
+      records = withConnectionId(records, port, connectionId);
       deps.persist?.(records);
     },
   });

@@ -39,6 +39,14 @@ describe('snapPackageForBrowser', () => {
   });
 });
 
+describe('snapSandboxProfileDir — named', () => {
+  it('routes a named profile under snap common', () => {
+    expect(snapSandboxProfileDir('chromium', { HOME: '/h' }, 'alice')).toBe(
+      '/h/snap/chromium/common/pwa-debug-profiles/alice',
+    );
+  });
+});
+
 describe('snapSandboxProfileDir', () => {
   it('routes under ~/snap/<pkg>/common (NOT the snap-blocked ~/.pwa-debug)', () => {
     expect(snapSandboxProfileDir('chromium', { HOME: '/h' })).toBe(

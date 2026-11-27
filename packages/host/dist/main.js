@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { createReadStream, readdirSync, mkdtempSync, rmSync, existsSync, mkdirSync, writeFileSync, renameSync, readFileSync, watch, realpathSync } from 'node:fs';
+import { createReadStream, rmSync, readdirSync, statSync, mkdirSync, writeFileSync, renameSync, readFileSync, mkdtempSync, existsSync, watch, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { stderr, stdin, stdout } from 'node:process';
 import { createConnection, createServer } from 'node:net';
@@ -9,21 +9,22 @@ import { readFile, mkdir, writeFile, rename, access, appendFile, chmod, stat, un
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { createInterface } from 'node:readline';
-import { spawn, execFile } from 'node:child_process';
+import { spawn, execFile, execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import require$$0 from 'util';
 import require$$1 from 'path';
 import require$$2 from 'child_process';
+import { createServer as createServer$1 } from 'node:http';
 
-const MAX_MESSAGE_BYTES = 64 * 1024 * 1024;
+const MAX_MESSAGE_BYTES$1 = 64 * 1024 * 1024;
 const frameMessage = (value) => {
     const json = JSON.stringify(value);
     if (json === undefined) {
         throw new Error('framing: value is not JSON-serializable');
     }
     const body = new TextEncoder().encode(json);
-    if (body.byteLength > MAX_MESSAGE_BYTES) {
-        throw new Error(`framing: message body ${body.byteLength}B exceeds max ${MAX_MESSAGE_BYTES}B`);
+    if (body.byteLength > MAX_MESSAGE_BYTES$1) {
+        throw new Error(`framing: message body ${body.byteLength}B exceeds max ${MAX_MESSAGE_BYTES$1}B`);
     }
     const out = new Uint8Array(4 + body.byteLength);
     new DataView(out.buffer).setUint32(0, body.byteLength, true);
@@ -43,8 +44,8 @@ const createFrameReader = () => {
         while (merged.byteLength - offset >= 4) {
             const view = new DataView(merged.buffer, merged.byteOffset + offset, 4);
             const len = view.getUint32(0, true);
-            if (len > MAX_MESSAGE_BYTES) {
-                throw new Error(`framing: incoming length ${len} exceeds max ${MAX_MESSAGE_BYTES}`);
+            if (len > MAX_MESSAGE_BYTES$1) {
+                throw new Error(`framing: incoming length ${len} exceeds max ${MAX_MESSAGE_BYTES$1}`);
             }
             if (merged.byteLength - offset < 4 + len)
                 break;
@@ -65,15 +66,995 @@ const createFrameReader = () => {
     };
 };
 
-const isRecord$2 = (v) => v !== null && typeof v === 'object';
+const B64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+const encodeAsciiToBase64Url = (ascii) => {
+    let out = '';
+    let buffer = 0;
+    let bits = 0;
+    for (let i = 0; i < ascii.length; i++) {
+        buffer = (buffer << 8) | (ascii.charCodeAt(i) & 0xff);
+        bits += 8;
+        while (bits >= 6) {
+            bits -= 6;
+            out += B64_ALPHABET.charAt((buffer >> bits) & 0x3f);
+        }
+    }
+    if (bits > 0) {
+        out += B64_ALPHABET.charAt((buffer << (6 - bits)) & 0x3f);
+    }
+    return out;
+};
+const decodeBase64UrlToAscii = (s) => {
+    let out = '';
+    let buffer = 0;
+    let bits = 0;
+    for (let i = 0; i < s.length; i++) {
+        const ch = s.charAt(i);
+        const idx = B64_ALPHABET.indexOf(ch);
+        if (idx === -1)
+            return null;
+        buffer = (buffer << 6) | idx;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out += String.fromCharCode((buffer >> bits) & 0xff);
+        }
+    }
+    return out;
+};
+const encodeCursor = (parts) => {
+    const json = JSON.stringify({
+        sid: parts.sessionId,
+        seq: parts.sequenceNumber,
+    });
+    return encodeAsciiToBase64Url(json);
+};
+const decodeCursor = (cursor) => {
+    if (typeof cursor !== 'string' || cursor.length === 0) {
+        return { ok: false, error: 'cursor is empty' };
+    }
+    const json = decodeBase64UrlToAscii(cursor);
+    if (json === null) {
+        return { ok: false, error: 'cursor contains non-base64url characters' };
+    }
+    let parsed;
+    try {
+        parsed = JSON.parse(json);
+    }
+    catch {
+        return { ok: false, error: 'cursor payload is not valid JSON' };
+    }
+    if (parsed === null || typeof parsed !== 'object') {
+        return { ok: false, error: 'cursor payload is not an object' };
+    }
+    const obj = parsed;
+    if (typeof obj.sid !== 'string' || obj.sid.length === 0) {
+        return { ok: false, error: 'cursor.sid missing or not a non-empty string' };
+    }
+    if (typeof obj.seq !== 'number' ||
+        !Number.isFinite(obj.seq) ||
+        !Number.isInteger(obj.seq)) {
+        return { ok: false, error: 'cursor.seq missing or not a finite integer' };
+    }
+    return {
+        ok: true,
+        value: { sessionId: obj.sid, sequenceNumber: obj.seq },
+    };
+};
+
+const compilePatternList = (sources, fieldPathPrefix) => {
+    if (sources === undefined || sources.length === 0) {
+        return { ok: true, value: [] };
+    }
+    const out = [];
+    let i = 0;
+    for (const src of sources) {
+        try {
+            out.push(new RegExp(src));
+        }
+        catch (e) {
+            return {
+                ok: false,
+                error: {
+                    kind: 'pattern_invalid',
+                    fieldPath: `${fieldPathPrefix}[${i}]`,
+                    error: e instanceof Error ? e.message : String(e),
+                },
+            };
+        }
+        i++;
+    }
+    return { ok: true, value: out };
+};
+const eventTextForPattern = (event) => {
+    try {
+        return JSON.stringify(event) ?? '';
+    }
+    catch {
+        return '';
+    }
+};
+const compileSourceFilter = (spec) => {
+    const includeResult = compilePatternList(spec?.pattern?.include, 'pattern.include');
+    if (!includeResult.ok)
+        return { ok: false, error: includeResult.error };
+    const excludeResult = compilePatternList(spec?.pattern?.exclude, 'pattern.exclude');
+    if (!excludeResult.ok)
+        return { ok: false, error: excludeResult.error };
+    const include = includeResult.value;
+    const exclude = excludeResult.value;
+    const levelSet = spec?.level !== undefined && spec.level.length > 0
+        ? new Set(spec.level)
+        : null;
+    const predicate = (event) => {
+        if (levelSet !== null) {
+            const lvl = event.level;
+            if (lvl === undefined || !levelSet.has(lvl))
+                return false;
+        }
+        if (include.length === 0 && exclude.length === 0)
+            return true;
+        const text = eventTextForPattern(event);
+        for (const re of exclude) {
+            if (re.test(text))
+                return false;
+        }
+        if (include.length > 0) {
+            let any = false;
+            for (const re of include) {
+                if (re.test(text)) {
+                    any = true;
+                    break;
+                }
+            }
+            if (!any)
+                return false;
+        }
+        return true;
+    };
+    return { ok: true, predicate };
+};
+
+/**
+ * Cross-package settings vocabulary — the single source of truth for every
+ * user-tunable setting in pwa-debug.
+ *
+ * Plug-ability invariant (M7): adding a new setting is exactly ONE line in
+ * {@link SettingTypeMap} + ONE entry in {@link SETTINGS_SCHEMA}. The host
+ * settings store, the settings.* MCP tools, and the extension settings cache
+ * all iterate {@link settingKeys} / {@link getSettingEntry} — no key is ever
+ * hardcoded — so a new key needs zero changes to any consumer's shape.
+ *
+ * Lives in @pwa-debug/shared so the host store and the (T3) extension cache
+ * enforce identical key/value shapes at compile time via getSetting<K>.
+ */
+/** Runtime tuple of every {@link CaptureKind}, for validation and introspection. */
+const CAPTURE_KINDS = [
+    'console',
+    'network',
+    'dom_mutations',
+    'lifecycle',
+    'store_change',
+    'replay',
+    'library_popup',
+    'page_error',
+    'sw_state',
+];
+// --- internal primitive guards (not exported; not part of the public surface) ---
+const isNonNegInt = (v) => typeof v === 'number' &&
+    Number.isFinite(v) &&
+    Number.isInteger(v) &&
+    v >= 0;
+const isBoolean = (v) => typeof v === 'boolean';
+/** A valid TCP port for remote debugging: integer in [1, 65535]. */
+const isPort = (v) => typeof v === 'number' &&
+    Number.isInteger(v) &&
+    v >= 1 &&
+    v <= 65535;
+const isStringArray$1 = (v) => Array.isArray(v) && v.every((x) => typeof x === 'string');
+const isCaptureKindSubset = (v) => Array.isArray(v) &&
+    new Set(v).size === v.length &&
+    v.every((x) => CAPTURE_KINDS.includes(x));
+const isPlainObject$1 = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
+const isReadControlValue = (v) => {
+    if (!isPlainObject$1(v))
+        return false;
+    const allowed = CAPTURE_KINDS;
+    for (const [k, flag] of Object.entries(v)) {
+        if (!allowed.includes(k))
+            return false;
+        if (typeof flag !== 'boolean')
+            return false;
+    }
+    return true;
+};
+const isReadControlsRecord = (v) => {
+    if (!isPlainObject$1(v))
+        return false;
+    for (const value of Object.values(v)) {
+        if (!isReadControlValue(value))
+            return false;
+    }
+    return true;
+};
+const CONSOLE_LEVELS = [
+    'log',
+    'info',
+    'warn',
+    'error',
+    'debug',
+    'trace',
+];
+const isFilterPattern = (v) => {
+    if (!isPlainObject$1(v))
+        return false;
+    for (const [k, val] of Object.entries(v)) {
+        if (k !== 'include' && k !== 'exclude')
+            return false;
+        if (val === undefined)
+            continue;
+        if (!Array.isArray(val))
+            return false;
+        if (!val.every((x) => typeof x === 'string'))
+            return false;
+    }
+    return true;
+};
+const FILTER_SPEC_SOURCE_KEYS = ['level', 'pattern'];
+const isSourceFilterSpec = (v) => {
+    if (!isPlainObject$1(v))
+        return false;
+    for (const [k, val] of Object.entries(v)) {
+        if (!FILTER_SPEC_SOURCE_KEYS.includes(k))
+            return false;
+        if (val === undefined)
+            continue;
+        if (k === 'level') {
+            if (!Array.isArray(val))
+                return false;
+            if (!val.every((x) => typeof x === 'string' && CONSOLE_LEVELS.includes(x)))
+                return false;
+        }
+        else if (k === 'pattern') {
+            if (!isFilterPattern(val))
+                return false;
+        }
+    }
+    return true;
+};
+const isCaptureFiltersRecord = (v) => {
+    if (!isPlainObject$1(v))
+        return false;
+    const allowed = CAPTURE_KINDS;
+    for (const [k, val] of Object.entries(v)) {
+        if (!allowed.includes(k))
+            return false;
+        if (val === undefined)
+            continue;
+        if (!isSourceFilterSpec(val))
+            return false;
+    }
+    return true;
+};
+/**
+ * The schema as data. Frozen. THIS is the single const instance; every
+ * consumer reaches it through {@link settingKeys} / {@link getSettingEntry}.
+ */
+const SETTINGS_SCHEMA = Object.freeze({
+    'capture.memoryCutoffPerKind': {
+        key: 'capture.memoryCutoffPerKind',
+        type: 'number',
+        default: 5000,
+        scope: 'host',
+        description: 'Max events retained in memory per capture kind before eviction (overflow goes to disk when capture.diskSpill.enabled).',
+        validate: isNonNegInt,
+    },
+    'capture.diskSpill.enabled': {
+        key: 'capture.diskSpill.enabled',
+        type: 'boolean',
+        default: false,
+        scope: 'host',
+        description: 'When true, events evicted from the in-memory ring buffer are written to on-disk jsonl archives instead of dropped.',
+        validate: isBoolean,
+    },
+    'capture.diskSpill.archiveLongevityDays': {
+        key: 'capture.diskSpill.archiveLongevityDays',
+        type: 'number',
+        default: 7,
+        scope: 'host',
+        description: 'Age in days after which a disk archive file is pruned on the next pruner tick.',
+        validate: isNonNegInt,
+    },
+    'capture.diskSpill.maxBytes': {
+        key: 'capture.diskSpill.maxBytes',
+        type: 'number',
+        default: 100_000_000,
+        scope: 'host',
+        description: 'Total disk-archive byte cap; oldest archive files are evicted first when exceeded.',
+        validate: isNonNegInt,
+    },
+    'sites.allowlist': {
+        key: 'sites.allowlist',
+        type: 'string[]',
+        default: ['*'],
+        scope: 'both',
+        description: 'Glob patterns of origins/URLs the capture pipeline is permitted to record. Default ["*"] = all sites.',
+        validate: isStringArray$1,
+    },
+    'sites.blocklist': {
+        key: 'sites.blocklist',
+        type: 'string[]',
+        default: [],
+        scope: 'both',
+        description: 'Glob patterns of origins/URLs never captured; takes precedence over sites.allowlist.',
+        validate: isStringArray$1,
+    },
+    'capture.enabledKinds': {
+        key: 'capture.enabledKinds',
+        type: 'enum[]',
+        default: [
+            'console',
+            'network',
+            'dom_mutations',
+            'lifecycle',
+            'store_change',
+            'replay',
+            'library_popup',
+            'sw_state',
+        ],
+        scope: 'both',
+        description: 'Subset of capture kinds actively recorded. Empty = capture nothing.',
+        validate: isCaptureKindSubset,
+        enumValues: CAPTURE_KINDS,
+    },
+    'sites.readControls': {
+        key: 'sites.readControls',
+        type: 'record',
+        default: Object.freeze({}),
+        scope: 'both',
+        description: 'Per-site, per-kind read-permission overrides. Keys are glob patterns (same matcher as sites.allowlist); values are objects of CaptureKind→boolean flags. Missing flag = allowed; false denies that kind for matching URLs. Most-specific (longest) pattern wins per URL; ties broken lexicographically. Only DENIES events otherwise allowed by sites.allowlist + capture.enabledKinds — cannot re-enable what allowlist already rejected.',
+        validate: isReadControlsRecord,
+    },
+    'capture.filters': {
+        key: 'capture.filters',
+        type: 'record',
+        default: Object.freeze({}),
+        scope: 'both',
+        description: 'Per-kind source-side capture filters. Keys are CaptureKinds; values are wire FilterSpecs (level + pattern only — cursors and limit are seq-based, meaningful only on the host). When set, the capture chokepoint applies the compiled predicate BEFORE the event reaches the host buffer; rejected events are dropped at the source. Validation tightens the wire shape to source-applicable fields only.',
+        validate: isCaptureFiltersRecord,
+    },
+    'capture.stores.allowDispatch': {
+        key: 'capture.stores.allowDispatch',
+        type: 'boolean',
+        default: false,
+        scope: 'both',
+        description: 'When true, redux_dispatch (and forthcoming store-system dispatch tools) may write to the page-world store; when false (default), the dispatch tool rejects with an actionable next_steps[] hint. Gates the only write surface in the store-introspection family — reads (redux_get_state, redux_subscribe, redux_tail) are unaffected.',
+        validate: isBoolean,
+    },
+    'capture.sourceMap.enabled': {
+        key: 'capture.sourceMap.enabled',
+        type: 'boolean',
+        default: true,
+        scope: 'both',
+        description: 'When true (default), source_map_resolve fetches and resolves source maps to translate generated stack frames into original-source coordinates. When false, the tool returns errorResponse with a hint. M13 ships query-time resolution only; capture-time auto-annotation is deferred to M13.5.',
+        validate: isBoolean,
+    },
+    'launch.defaultPort': {
+        key: 'launch.defaultPort',
+        type: 'number',
+        default: 9222,
+        scope: 'host',
+        description: 'Default remote-debugging port used by pdl_launch_browser when no explicit `port` arg is given. 9222 is the chrome-devtools-mcp convention. Change it if 9222 is already in use on your machine.',
+        validate: isPort,
+    },
+});
+/**
+ * All setting keys in stable schema-declaration order — the canonical
+ * iteration order for defaults-merge and settings.list_schema.
+ */
+const settingKeys = () => Object.keys(SETTINGS_SCHEMA);
+/**
+ * Typed accessor for a single schema entry — the one DRY lookup point so a
+ * future key change is a single schema edit, never a consumer change.
+ */
+const getSettingEntry = (key) => SETTINGS_SCHEMA[key];
+/**
+ * Central pure type-guard: validate an unknown value against a key's schema
+ * validator. Single validation path shared by the host_settings store and the
+ * settings.set MCP tool. Narrows `value` to SettingTypeMap[K] on true.
+ */
+const validateSettingValue = (key, value) => getSettingEntry(key).validate(value);
+/**
+ * Factory producing a fresh fully-materialized {@link SettingsRecord} of every
+ * key's default. Array and plain-object defaults are cloned so the result
+ * never aliases the frozen SETTINGS_SCHEMA. The base the host_settings store
+ * merges over.
+ */
+const defaultSettings = () => Object.fromEntries(settingKeys().map((k) => {
+    const d = getSettingEntry(k).default;
+    if (Array.isArray(d))
+        return [k, [...d]];
+    if (isPlainObject$1(d))
+        return [k, { ...d }];
+    return [k, d];
+}));
+
+// Single source of truth for the Path 7 pdl_* interaction action tools.
+//
+// Both the host (builds a ToolDef + Zod schema per entry) and the extension
+// (SW request routing + page-world dispatch) import this table, so tool names,
+// their dom_actions action kind, and their parameters stay in sync across
+// packages. Adding a tool = one entry here + (for new param shapes) the typed
+// param model below; the three generic layers need no per-tool code.
+const S = (key, required = false, description) => ({
+    key,
+    type: 'string',
+    ...(required ? { required } : {}),
+    ...(description !== undefined ? { description } : {}),
+});
+const N = (key, required = false, description) => ({
+    key,
+    type: 'number',
+    ...(required ? { required } : {}),
+    ...(description !== undefined ? { description } : {}),
+});
+const B = (key, description) => ({
+    key,
+    type: 'boolean',
+    ...(description !== undefined ? { description } : {}),
+});
+const ACTION_TOOL_SPECS = Object.freeze([
+    // --- discrete (pointer/keyboard) ---
+    { tool: 'pdl_click', action: 'click', params: [], summary: 'Click an element (full pointer/mouse event chain so React/Vue delegated onClick fires).' },
+    { tool: 'pdl_dblclick', action: 'dblclick', params: [], summary: 'Double-click an element.' },
+    { tool: 'pdl_fill', action: 'fill', params: [S('value', true, 'text to set')], summary: "Set an input/textarea/select value via the native setter + input/change (works with React controlled inputs)." },
+    { tool: 'pdl_submit', action: 'submit', params: [], summary: 'Submit the form owning the located element (requestSubmit).' },
+    { tool: 'pdl_hover', action: 'hover', params: [], summary: 'Hover an element (pointer/mouse over/enter/move).' },
+    { tool: 'pdl_focus', action: 'focus', params: [], summary: 'Focus an element.' },
+    { tool: 'pdl_blur', action: 'blur', params: [], summary: 'Blur an element.' },
+    { tool: 'pdl_check', action: 'check', params: [], summary: 'Check a checkbox/radio (idempotent; native click path so onChange fires).' },
+    { tool: 'pdl_uncheck', action: 'uncheck', params: [], summary: 'Uncheck a checkbox (idempotent).' },
+    { tool: 'pdl_select_option', action: 'selectOption', params: [S('value', false, 'option value'), S('label', false, 'visible option label')], summary: 'Select a <select> option by value or visible label (one required).' },
+    { tool: 'pdl_key_press', action: 'keyPress', params: [S('key', true, "a character or named key e.g. 'Enter','Tab','ArrowDown'")], summary: "Press a single key on an element (keydown/keypress/keyup for the page's key handlers). Synthetic key events do NOT perform the browser's default action: Enter does not submit a form (use pdl_submit), Tab does not move focus (use pdl_focus), and a printable key does not insert text (use pdl_type_sequence or pdl_fill)." },
+    { tool: 'pdl_type_sequence', action: 'typeSequence', params: [S('value', true, 'string to type char-by-char')], summary: 'Type a string into an editable element char-by-char.' },
+    // --- gestures (pointer/touch) ---
+    { tool: 'pdl_drag', action: 'drag', params: [N('toX', false, 'destination viewport X'), N('toY', false, 'destination viewport Y'), S('targetSelector', false, 'CSS selector for the drop target (alternative to toX/toY)'), N('steps', false, 'pointermove steps (default 10)'), B('html5', 'also fire the native HTML5 drag/drop sequence with a DataTransfer')], summary: 'Drag the located element to a point (toX/toY) or onto targetSelector; pointer drag + optional HTML5 DnD.' },
+    { tool: 'pdl_scroll', action: 'scroll', params: [N('deltaX', false, 'horizontal scroll delta'), N('deltaY', false, 'vertical scroll delta'), B('intoView', 'scrollIntoView (centered) instead of by-delta')], summary: 'Scroll the located element by delta (dispatches wheel + scrollBy) or scrollIntoView.' },
+    { tool: 'pdl_swipe', action: 'swipe', params: [{ key: 'direction', type: 'enum', required: true, enum: ['up', 'down', 'left', 'right'], description: 'swipe direction' }, N('distance', false, 'px distance (default 100)'), N('steps', false, 'touchmove steps (default 10)')], summary: 'Swipe a touch across the located element in a direction.' },
+    { tool: 'pdl_tap', action: 'tap', params: [], summary: 'Tap (touchstart/touchend) the located element.' },
+    { tool: 'pdl_double_tap', action: 'doubleTap', params: [], summary: 'Double-tap the located element.' },
+    { tool: 'pdl_long_press', action: 'longPress', params: [N('duration', false, 'hold ms before release (default 500)')], summary: 'Long-press the located element (holds, then releases + contextmenu).' },
+    { tool: 'pdl_pinch', action: 'pinch', params: [N('scale', true, 'target scale: >1 zoom in, <1 zoom out'), N('steps', false, 'touchmove steps (default 10)')], summary: 'Pinch-zoom on the located element with two touches.' },
+]);
+
+/**
+ * Wire contract between the host and the page-world CDP bundle
+ * (packages/extension/src/page-world-cdp.ts). Both sides import these, so a
+ * rename cannot silently split them. Bump CDP_BRIDGE_VERSION on any change.
+ */
+const CDP_BRIDGE_VERSION = 1;
+/** Created by the host with Runtime.addBinding before the bundle runs. */
+const CDP_EMIT_BINDING = '__pwaDebugCdpEmit';
+/** Page global the host calls through Runtime.evaluate. */
+const CDP_GLOBAL = '__pwaDebugCdp';
+
+// A bare javascript: URL would run script in the target page context on navigate;
+// reject it. Everything else (http(s), file:, about:, data:, chrome:, localhost
+// shorthand) is allowed — this is a debugging driver, not a sandbox.
+const JAVASCRIPT_SCHEME = /^javascript:/i;
+const HAS_SCHEME = /^[a-z][a-z0-9+.-]*:/i;
+/**
+ * Normalize a caller-supplied navigation URL: trim, reject empty / javascript:,
+ * and assume https:// when no scheme is given (so `example.com` works). Returns
+ * null when the input is unusable so the caller can surface a clear error.
+ * Shared by the extension (chrome.tabs) and the host (CDP Page.navigate) so both
+ * navigation paths accept exactly the same URLs.
+ */
+const normalizeUrl = (raw) => {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0)
+        return null;
+    if (JAVASCRIPT_SCHEME.test(trimmed))
+        return null;
+    return HAS_SCHEME.test(trimmed) ? trimmed : `https://${trimmed}`;
+};
+
+const REGEX_SPECIALS = /[.+?^${}()|[\]\\]/g;
+const globToRegex = (pattern) => {
+    const escaped = pattern.replace(REGEX_SPECIALS, '\\$&').replace(/\*/g, '.*');
+    return new RegExp(`^${escaped}$`);
+};
+const matchesAnyGlob = (value, patterns) => patterns.some((p) => globToRegex(p).test(value));
+/**
+ * Raw captured-event kinds (6) -> M7 capture categories (4).
+ * The union side reflects the captured_event.ts kind discriminants.
+ */
+const KIND_MAP = Object.freeze({
+    console: 'console',
+    fetch: 'network',
+    xhr: 'network',
+    websocket: 'network',
+    dom_mutation: 'dom_mutations',
+    lifecycle: 'lifecycle',
+    // App service-worker lifecycle: its own capture category + host buffer.
+    sw_state: 'sw_state',
+    store_change: 'store_change',
+    replay: 'replay',
+    library_popup: 'library_popup',
+});
+const eventKindToCaptureKind = (rawKind) => KIND_MAP[rawKind] ?? null;
+const isKindEnabled = (rawKind, enabledKinds) => {
+    const ck = eventKindToCaptureKind(rawKind);
+    if (ck === null)
+        return true; // unknown raw kinds default-allow (future-compat)
+    return enabledKinds.includes(ck);
+};
+const isUrlAllowed = (url, allowlist, blocklist) => {
+    if (matchesAnyGlob(url, blocklist))
+        return false; // blocklist wins
+    if (allowlist.length === 0)
+        return false; // explicit opt-in model
+    return matchesAnyGlob(url, allowlist);
+};
+/**
+ * Pick the most-specific readControls entry whose glob pattern matches `url`.
+ * Specificity = longest pattern string; ties broken by lexicographic order of
+ * the pattern so the choice is deterministic. Returns undefined when no
+ * pattern matches (caller treats as no restriction).
+ */
+const pickMostSpecificReadControl = (url, controls) => {
+    let winnerPattern;
+    let winnerValue;
+    for (const [pattern, value] of Object.entries(controls)) {
+        if (!matchesAnyGlob(url, [pattern]))
+            continue;
+        if (winnerPattern === undefined) {
+            winnerPattern = pattern;
+            winnerValue = value;
+            continue;
+        }
+        if (pattern.length > winnerPattern.length ||
+            (pattern.length === winnerPattern.length && pattern < winnerPattern)) {
+            winnerPattern = pattern;
+            winnerValue = value;
+        }
+    }
+    return winnerValue;
+};
+/**
+ * True iff the resolved readControls entry permits the given CaptureKind.
+ * Missing flag = allowed (no restriction); explicit `false` denies. Undefined
+ * control (no matching readControls entry) = allowed.
+ */
+const isKindAllowedByReadControls = (kind, control) => control?.[kind] !== false;
+/**
+ * True iff the per-kind capture.filters predicate (if configured) accepts the
+ * event. No filter for the resolved kind => allow. compileSourceFilter ok:false
+ * (malformed regex despite the schema validator) => fail-open (allow) so a
+ * single bad filter cannot suppress all events of a kind.
+ */
+const passesCaptureFilter = (event, captureKind, filters) => {
+    const spec = filters[captureKind];
+    if (spec === undefined)
+        return true;
+    const compiled = compileSourceFilter(spec);
+    if (!compiled.ok)
+        return true;
+    return compiled.predicate(event);
+};
+const shouldCaptureEvent = (event, settings) => {
+    if (!isKindEnabled(event.kind, settings['capture.enabledKinds'])) {
+        return false;
+    }
+    if (!isUrlAllowed(event.frameUrl, settings['sites.allowlist'], settings['sites.blocklist'])) {
+        return false;
+    }
+    const captureKind = eventKindToCaptureKind(event.kind);
+    if (captureKind === null)
+        return true; // unknown raw kinds default-allow
+    const control = pickMostSpecificReadControl(event.frameUrl, settings['sites.readControls']);
+    if (!isKindAllowedByReadControls(captureKind, control))
+        return false;
+    return passesCaptureFilter(event, captureKind, settings['capture.filters']);
+};
+
+/** Limits for caller-defined checks (layout_sweep custom_checks). */
+const CUSTOM_CHECK_LIMITS = Object.freeze({
+    max_checks: 20,
+    max_expression: 10_000,
+    /** Findings kept per check per view. */
+    max_findings: 100,
+});
+const NAME = /^[a-z][a-z0-9_]{0,39}$/;
+const isRecord$2 = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+/**
+ * Validate caller checks: an array of { name, expression }, names lowercase
+ * snake_case (1-40 chars, starting with a letter) and unique, expressions
+ * non-empty and at most max_expression chars, at most max_checks entries.
+ * Pure. Whether an expression compiles is only known in the page.
+ */
+const resolveCustomChecks = (input) => {
+    if (input === undefined)
+        return { ok: true, checks: [] };
+    if (!Array.isArray(input))
+        return { ok: false, error: 'custom_checks must be an array of { name, expression }' };
+    if (input.length > CUSTOM_CHECK_LIMITS.max_checks) {
+        return { ok: false, error: `custom_checks: at most ${CUSTOM_CHECK_LIMITS.max_checks} checks` };
+    }
+    const bad = input
+        .map((c, i) => {
+        if (!isRecord$2(c))
+            return `custom_checks[${i}] must be an object { name, expression }`;
+        const { name, expression } = c;
+        if (typeof name !== 'string' || !NAME.test(name)) {
+            return `custom_checks[${i}].name must be lowercase letters, digits and _ (1-40 chars, starting with a letter)`;
+        }
+        if (typeof expression !== 'string' || expression.trim() === '') {
+            return `custom_checks[${i}].expression (${name}) must be a non-empty string`;
+        }
+        if (expression.length > CUSTOM_CHECK_LIMITS.max_expression) {
+            return `custom_checks[${i}].expression (${name}) is longer than ${CUSTOM_CHECK_LIMITS.max_expression} characters`;
+        }
+        return null;
+    })
+        .find((e) => e !== null);
+    if (bad !== undefined && bad !== null)
+        return { ok: false, error: bad };
+    const checks = input.map((c) => Object.freeze({ name: c['name'], expression: c['expression'] }));
+    const names = checks.map((c) => c.name);
+    const dup = names.find((n, i) => names.indexOf(n) !== i);
+    if (dup !== undefined)
+        return { ok: false, error: `custom_checks: duplicate name "${dup}"` };
+    return { ok: true, checks: Object.freeze(checks) };
+};
+
+/** Built-in unresolved-copy patterns (spec §6.1 text_patterns). */
+const DEFAULT_CHECKS = Object.freeze({
+    page_overflow_x: { enabled: true },
+    offscreen: { enabled: true },
+    // WCAG 2.2 AA 2.5.8 target size (minimum). 44/48 = platform guidelines.
+    tap_target: { enabled: true, min: 24 },
+    pinned_visible: { enabled: true, pinned_selectors: [] },
+    text_clipped: { enabled: true },
+    edge_contact: { enabled: true, min_inset: 4 },
+    ring_clipped: { enabled: true, min_px: 1 },
+    text_patterns: { enabled: true, extra: [] },
+    errors: { enabled: true },
+    // Off: gradients and images make the effective background approximate.
+    contrast: { enabled: false },
+});
+const mergeCheck = (key, input) => {
+    const base = DEFAULT_CHECKS[key];
+    const given = input[key];
+    if (given === undefined)
+        return base;
+    if (typeof given === 'boolean')
+        return { ...base, enabled: given };
+    return { ...base, enabled: true, ...given };
+};
+/** Returns the first regex source that does not compile, or null. */
+const compiles = (source) => {
+    try {
+        new RegExp(source, 'g');
+        return true;
+    }
+    catch {
+        return false;
+    }
+};
+const findInvalidPattern = (sources) => sources.find((s) => !compiles(s)) ?? null;
+const inRange = (n, lo, hi) => typeof n === 'number' && Number.isFinite(n) && n >= lo && n <= hi;
+/**
+ * Merge a caller's partial check config over DEFAULT_CHECKS and validate the
+ * knobs (tap min 1..200 px, edge inset 0..64 px, ring cut 1..64 px, extra patterns compile,
+ * pinned selectors are strings). Pure: same input, same result.
+ */
+const resolveChecksConfig = (input) => {
+    const src = input ?? {};
+    const config = Object.freeze({
+        page_overflow_x: mergeCheck('page_overflow_x', src),
+        offscreen: mergeCheck('offscreen', src),
+        tap_target: mergeCheck('tap_target', src),
+        pinned_visible: mergeCheck('pinned_visible', src),
+        text_clipped: mergeCheck('text_clipped', src),
+        edge_contact: mergeCheck('edge_contact', src),
+        ring_clipped: mergeCheck('ring_clipped', src),
+        text_patterns: mergeCheck('text_patterns', src),
+        errors: mergeCheck('errors', src),
+        contrast: mergeCheck('contrast', src),
+    });
+    if (!inRange(config.tap_target.min, 1, 200)) {
+        return { ok: false, error: 'checks.tap_target.min must be a number from 1 to 200 (CSS px)' };
+    }
+    if (!inRange(config.edge_contact.min_inset, 0, 64)) {
+        return { ok: false, error: 'checks.edge_contact.min_inset must be a number from 0 to 64 (CSS px)' };
+    }
+    if (!inRange(config.ring_clipped.min_px, 1, 64)) {
+        return { ok: false, error: 'checks.ring_clipped.min_px must be a number from 1 to 64 (CSS px)' };
+    }
+    const extra = config.text_patterns.extra;
+    if (!Array.isArray(extra) || extra.some((p) => typeof p !== 'string')) {
+        return { ok: false, error: 'checks.text_patterns.extra must be an array of regex source strings' };
+    }
+    const bad = findInvalidPattern(extra);
+    if (bad !== null) {
+        return { ok: false, error: `checks.text_patterns.extra: invalid regex ${JSON.stringify(bad)}` };
+    }
+    const pinned = config.pinned_visible.pinned_selectors;
+    if (!Array.isArray(pinned) || pinned.some((p) => typeof p !== 'string')) {
+        return { ok: false, error: 'checks.pinned_visible.pinned_selectors must be an array of CSS selectors' };
+    }
+    return { ok: true, config };
+};
+
+const DEFAULT_MAX_VIEWS = 2000;
+const HARD_MAX_VIEWS = 10000;
+const MAX_PAGES = 200;
+const DEFAULT_WIDTHS = [360, 390, 430];
+const DEFAULT_HEIGHT = 800;
+const DEFAULT_DPR = 2;
+const DEFAULT_SCHEMES = ['light', 'dark'];
+const RESERVED_VARS = new Set(['state', 'scheme', 'page', 'width', 'height', 'viewport']);
+const DIM_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+/** Absolute URL for a page entry: absolute as given, or resolved against base_url. Null when unusable. */
+const resolvePageUrl = (page, baseUrl) => {
+    const p = page.trim();
+    if (p.length === 0 || /^javascript:/i.test(p))
+        return null;
+    try {
+        return baseUrl !== undefined ? new URL(p, baseUrl).href : new URL(p).href;
+    }
+    catch {
+        return null;
+    }
+};
+/** Every combination of the extra dimensions, in declaration order. No dimensions → [{}]. */
+const crossDimensions = (dims) => Object.entries(dims ?? {}).reduce((combos, [name, values]) => combos.flatMap((c) => values.map((v) => ({ ...c, [name]: v }))), [{}]);
+const toViewportSpec = (v) => ({
+    width: Math.round(v.width),
+    height: Math.round(v.height ?? DEFAULT_HEIGHT),
+    dpr: v.dpr ?? DEFAULT_DPR,
+    mobile: v.mobile ?? true,
+});
+/** Viewports given by the caller, or the defaults: phones start with their own size. */
+const defaultViewports = (target) => [
+    ...(target === 'phone' ? [null] : []),
+    ...DEFAULT_WIDTHS.map((width) => toViewportSpec({ width })),
+];
+const validViewport = (v) => Number.isFinite(v.width) &&
+    v.width >= 120 &&
+    v.width <= 3840 &&
+    (v.height === undefined || (Number.isFinite(v.height) && v.height >= 120 && v.height <= 4320)) &&
+    (v.dpr === undefined || (Number.isFinite(v.dpr) && v.dpr > 0 && v.dpr <= 5));
+const checkDimensions = (dims) => {
+    const bad = Object.entries(dims ?? {}).find(([name, values]) => !DIM_NAME.test(name) ||
+        RESERVED_VARS.has(name) ||
+        !Array.isArray(values) ||
+        values.length === 0 ||
+        values.some((v) => typeof v !== 'string'));
+    return bad === undefined
+        ? null
+        : `states.dimensions.${bad[0]}: name must be an identifier other than ${[...RESERVED_VARS].join('/')}, with a non-empty array of string values`;
+};
+/**
+ * Validate a sweep request and resolve its defaults into a plan. States are
+ * discovered per page at run time, so estimated_views counts one state per
+ * page; the runner re-checks max_views once each page's states are known.
+ */
+const planSweep = (input) => {
+    if (input.pages.length === 0)
+        return { ok: false, error: 'pages must list at least one page' };
+    if (input.pages.length > MAX_PAGES)
+        return { ok: false, error: `pages lists more than ${MAX_PAGES} pages` };
+    const resolved = input.pages.map((p) => resolvePageUrl(p, input.base_url));
+    const badIndex = resolved.findIndex((u) => u === null);
+    if (badIndex >= 0) {
+        return {
+            ok: false,
+            error: `pages[${badIndex}] ${JSON.stringify(input.pages[badIndex])} is not an absolute URL${input.base_url === undefined ? ' (pass base_url to use relative paths)' : ` and does not resolve against base_url`}`,
+        };
+    }
+    const given = input.viewports;
+    if (given !== undefined && (given.length === 0 || !given.every(validViewport))) {
+        return { ok: false, error: 'viewports: each needs width 120-3840, optional height 120-4320 and dpr 0-5' };
+    }
+    const viewports = given === undefined ? defaultViewports(input.target) : given.map(toViewportSpec);
+    const schemes = input.color_schemes ?? DEFAULT_SCHEMES;
+    if (schemes.length === 0)
+        return { ok: false, error: 'color_schemes must not be empty' };
+    const dimError = checkDimensions(input.states?.dimensions);
+    if (dimError !== null)
+        return { ok: false, error: dimError };
+    const maxViews = input.max_views ?? DEFAULT_MAX_VIEWS;
+    if (!Number.isInteger(maxViews) || maxViews < 1 || maxViews > HARD_MAX_VIEWS) {
+        return { ok: false, error: `max_views must be an integer from 1 to ${HARD_MAX_VIEWS}` };
+    }
+    const dimCombos = crossDimensions(input.states?.dimensions);
+    const pages = resolved;
+    const estimated = pages.length * viewports.length * schemes.length * dimCombos.length;
+    if (estimated > maxViews) {
+        return {
+            ok: false,
+            error: `the sweep plans at least ${estimated} views (pages × viewports × schemes × dimensions), over max_views ${maxViews}. Narrow it or raise max_views (up to ${HARD_MAX_VIEWS}).`,
+        };
+    }
+    return {
+        ok: true,
+        plan: {
+            target: input.target,
+            pages,
+            viewports,
+            schemes,
+            dimCombos,
+            ...(input.states !== undefined ? { states: input.states } : {}),
+            max_views: maxViews,
+            estimated_views: estimated,
+        },
+    };
+};
+/** Short page name for labels: the last path segment, else the host. */
+const LABEL_MAX = 60;
+/** Short stable tag for opaque URLs (data:, blob:), so labels stay readable. */
+const shortHash = (s) => ([...s].reduce((h, c) => ((h * 33) ^ c.charCodeAt(0)) >>> 0, 5381)).toString(36);
+const pageLabel = (url) => {
+    if (/^(data|blob|javascript|about):/i.test(url))
+        return `${url.split(':')[0]}:${shortHash(url)}`;
+    try {
+        const u = new URL(url);
+        const last = u.pathname.split('/').filter(Boolean).pop();
+        const label = last ?? u.host;
+        return label.length > LABEL_MAX ? `${label.slice(0, LABEL_MAX - 1)}…` : label;
+    }
+    catch {
+        return url.length > LABEL_MAX ? `${url.slice(0, LABEL_MAX - 1)}…` : url;
+    }
+};
+/** "4.30-sign-in.html@360 create/es/dark"; a native phone viewport reads "@device". */
+const viewLabel = (page, viewport, scheme, state, dims) => {
+    const parts = [state, ...Object.values(dims), scheme].filter((p) => p.length > 0);
+    return `${pageLabel(page)}@${viewport === null ? 'device' : viewport.width} ${parts.join('/')}`;
+};
+/**
+ * Views for one page once its states are known, ordered for the runner:
+ * viewport (one emulation change) → scheme → dimension combo → state.
+ */
+const planPageViews = (plan, page, states) => {
+    const keys = states.length === 0 ? [''] : states;
+    return plan.viewports.flatMap((viewport) => plan.schemes.flatMap((scheme) => plan.dimCombos.flatMap((dims) => keys.map((state) => ({
+        page,
+        viewport,
+        scheme,
+        state,
+        dims,
+        label: viewLabel(page, viewport, scheme, state, dims),
+    })))));
+};
+/** Variables a state driver sees for one view (spec §4). */
+const viewVars = (view, actual) => ({
+    ...view.dims,
+    state: view.state,
+    scheme: view.scheme,
+    page: view.page,
+    width: String(view.viewport?.width ?? actual.width),
+    height: String(view.viewport?.height ?? actual.height),
+});
+/** Fill {name} placeholders from vars (URI-encoded); unknown names are left as written. */
+const expandTemplate = (template, vars) => template.replace(/\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (whole, name) => {
+    const v = vars[name];
+    return v === undefined ? whole : encodeURIComponent(v);
+});
+
+/**
+ * Signature used for grouping: digit runs become '#' and whitespace collapses,
+ * so "card-12 \"Item 3\"" and "card-7 \"Item 4\"" are the same problem.
+ */
+const normalizeSignature = (signature) => signature.replace(/\d+/g, '#').replace(/\s+/g, ' ').trim();
+const groupKey = (f) => `${f.check}|${normalizeSignature(f.signature)}`;
+const addTo = (acc, f, whereCap) => {
+    if (acc === undefined)
+        return { first: f, count: 1, pages: [f.page], where: [f.where] };
+    return {
+        first: acc.first,
+        count: acc.count + 1,
+        pages: acc.pages.includes(f.page) ? acc.pages : [...acc.pages, f.page],
+        where: acc.where.length < whereCap && !acc.where.includes(f.where)
+            ? [...acc.where, f.where]
+            : acc.where,
+    };
+};
+const toGroup = (a) => ({
+    check: a.first.check,
+    signature: normalizeSignature(a.first.signature),
+    message: a.first.message,
+    count: a.count,
+    pages: a.pages,
+    where: a.where,
+    ...(a.first.rect !== undefined ? { rect: a.first.rect } : {}),
+});
+/**
+ * Collapse located findings into distinct problems keyed by check + normalized
+ * element signature. Most frequent first; ties by check then signature, so the
+ * order is stable. The first occurrence supplies the message and rect.
+ */
+const groupFindings = (findings, opts = {}) => {
+    const whereCap = opts.whereCap ?? 5;
+    const byKey = findings.reduce((m, f) => {
+        const k = groupKey(f);
+        return m.set(k, addTo(m.get(k), f, whereCap));
+    }, new Map());
+    return [...byKey.values()]
+        .map(toGroup)
+        .sort((a, b) => b.count - a.count ||
+        a.check.localeCompare(b.check) ||
+        a.signature.localeCompare(b.signature));
+};
+/** Totals for the result header: raw problems, distinct groups, raw count per check. */
+const summarizeFindings = (findings, groups) => ({
+    problems: findings.length,
+    groups: groups.length,
+    by_check: findings.reduce((acc, f) => ({ ...acc, [f.check]: (acc[f.check] ?? 0) + 1 }), {}),
+});
+/** Keep the first `cap` groups inline; report how many were left for the report file. */
+const capGroups = (groups, cap = 50) => ({
+    groups: groups.slice(0, cap),
+    omitted: Math.max(0, groups.length - cap),
+});
+
+/**
+ * Per-profile extension instance id, shared by the extension (which creates
+ * and stores it) and the host (which validates it from the register frame and
+ * keys the connection by it). URL- and log-safe, bounded length, and never
+ * contains the '#' the host uses to join it to the extension id.
+ */
+const INSTANCE_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+const isValidInstanceId = (value) => typeof value === 'string' && INSTANCE_ID_PATTERN.test(value);
+
+/**
+ * The extension <-> host WebSocket link, used when native messaging is not
+ * available (Android Chromium forks such as Bare, or a browser the host is not
+ * installed for). The host listens on 127.0.0.1 at this port; a phone reaches
+ * it through `adb reverse tcp:<port> tcp:<port>`. Both sides import the port
+ * from here so they cannot drift.
+ */
+const WS_LINK_PORT = 47230;
+/** Path the host serves the link on. */
+const WS_LINK_PATH = '/pwa-debug-link';
+
+/**
+ * Connection identity for extension (native-messaging) connections.
+ *
+ * Every browser profile loads the extension under the SAME extension id (the
+ * manifest pins a key), so the id alone cannot tell two browsers apart. Each
+ * profile's extension keeps its own random instanceId in chrome.storage.local
+ * and sends it in its register frame; the host keys the connection by
+ * `<extensionId>#<instanceId>`. A legacy extension that sends no instanceId
+ * keys by the bare extension id, exactly as before.
+ */
+/** Separator between the extension id and the per-profile instance id. */
+const INSTANCE_SEPARATOR = '#';
+/** The connection key for an extension connection. */
+const connectionIdOf = (extensionId, instanceId) => instanceId === undefined
+    ? extensionId
+    : `${extensionId}${INSTANCE_SEPARATOR}${instanceId}`;
+/**
+ * The extension id a connection id belongs to. A bare extension id and a CDP
+ * connection id ('cdp:…', which never contains the separator) come back
+ * unchanged.
+ */
+const baseExtensionIdOf = (connectionId) => {
+    const at = connectionId.indexOf(INSTANCE_SEPARATOR);
+    return at === -1 ? connectionId : connectionId.slice(0, at);
+};
+
+const isRecord$1 = (v) => v !== null && typeof v === 'object';
 const isOptionalString = (v) => v === undefined || typeof v === 'string';
 const isErrorField = (v) => {
     if (v === undefined)
         return true;
-    return isRecord$2(v) && typeof v['message'] === 'string';
+    return isRecord$1(v) && typeof v['message'] === 'string';
 };
 const parseIpcEnvelope = (value) => {
-    if (!isRecord$2(value)) {
+    if (!isRecord$1(value)) {
         throw new Error('ipc envelope: root is not an object');
     }
     const type = value['type'];
@@ -81,7 +1062,15 @@ const parseIpcEnvelope = (value) => {
         if (typeof value['extensionId'] !== 'string') {
             throw new Error('ipc envelope: register.extensionId is not a string');
         }
-        return Object.freeze({ type, extensionId: value['extensionId'] });
+        const instanceId = value['instanceId'];
+        if (instanceId !== undefined && !isValidInstanceId(instanceId)) {
+            throw new Error('ipc envelope: register.instanceId must match [A-Za-z0-9_-]{1,64} or be absent');
+        }
+        return Object.freeze({
+            type,
+            extensionId: value['extensionId'],
+            ...(instanceId !== undefined && { instanceId }),
+        });
     }
     if (type === 'request') {
         if (typeof value['requestId'] !== 'string') {
@@ -157,7 +1146,11 @@ const createIpcClient = async (opts) => {
         socket.once('connect', onConnect);
         socket.once('error', onError);
     });
-    socket.write(encodeIpcEnvelope({ type: 'register', extensionId: opts.extensionId }));
+    socket.write(encodeIpcEnvelope({
+        type: 'register',
+        extensionId: opts.extensionId,
+        ...(opts.instanceId !== undefined && { instanceId: opts.instanceId }),
+    }));
     socket.on('data', (chunk) => {
         let envelopes;
         try {
@@ -232,6 +1225,12 @@ const socketParentDir = (socketPath, platform = process.platform) => {
     return dirname(socketPath);
 };
 
+/**
+ * How long the NMH waits for the extension's opening register frame before
+ * registering without an instance id (a legacy extension never sends one: it
+ * stays silent until the host pushes its settings snapshot).
+ */
+const HANDSHAKE_TIMEOUT_MS = 500;
 const extensionIdFromOrigin = (origin) => {
     const stripped = origin
         .replace(/^chrome-extension:\/\//, '')
@@ -243,24 +1242,49 @@ const extensionIdFromOrigin = (origin) => {
     }
     return stripped;
 };
+/**
+ * Decide what the NMH registers with the host from the extension's first
+ * frame (null = none arrived in time). The browser-supplied origin is the
+ * authority for the extension id; the frame only contributes the instance id.
+ */
+const resolveRegistration = (originExtensionId, first) => {
+    if (first === null || first.type !== 'register') {
+        return Object.freeze({ extensionId: originExtensionId, consumedFirst: false });
+    }
+    const warning = first.extensionId === originExtensionId
+        ? undefined
+        : `register frame extensionId=${first.extensionId} differs from origin ${originExtensionId}; using origin`;
+    return Object.freeze({
+        extensionId: originExtensionId,
+        ...(first.instanceId !== undefined && { instanceId: first.instanceId }),
+        consumedFirst: true,
+        ...(warning !== undefined && { warning }),
+    });
+};
 const runNmhMode = (input) => new Promise((resolve, reject) => {
-    let extensionId;
+    let originExtensionId;
     try {
-        extensionId = extensionIdFromOrigin(input.origin);
+        originExtensionId = extensionIdFromOrigin(input.origin);
     }
     catch (err) {
         reject(err);
         return;
     }
     const socketPath = defaultSocketPath();
-    stderr.write(`[pwa-debug-host nmh] origin=${input.origin} extensionId=${extensionId} pid=${process.pid}\n`);
+    stderr.write(`[pwa-debug-host nmh] origin=${input.origin} extensionId=${originExtensionId} pid=${process.pid}\n`);
     const reader = createFrameReader();
     let settled = false;
     let client = null;
+    // Frames read before the IPC client is ready; flushed once it is.
+    const queued = [];
+    let handshakeDone = false;
+    let handshakeTimer = null;
     const finish = (err) => {
         if (settled)
             return;
         settled = true;
+        if (handshakeTimer !== null)
+            clearTimeout(handshakeTimer);
         stdin.removeAllListeners('data');
         stdin.removeAllListeners('end');
         stdin.removeAllListeners('error');
@@ -269,6 +1293,14 @@ const runNmhMode = (input) => new Promise((resolve, reject) => {
             reject(err);
         else
             resolve();
+    };
+    const forward = (c, env) => {
+        const result = c.send(env);
+        if (!result.ok) {
+            finish(new Error(`nmh_mode: ipc send failed: ${result.error}`));
+            return false;
+        }
+        return true;
     };
     const onIpcEnvelope = (env) => {
         try {
@@ -282,40 +1314,71 @@ const runNmhMode = (input) => new Promise((resolve, reject) => {
         stderr.write('[pwa-debug-host nmh] ipc closed; exiting\n');
         finish();
     };
-    createIpcClient({
-        socketPath,
-        extensionId,
-        onEnvelope: onIpcEnvelope,
-        onClose: onIpcClose,
-    })
-        .then((c) => {
-        client = c;
-        stdin.on('data', (chunk) => {
-            try {
-                const arr = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-                for (const raw of reader.push(arr)) {
-                    const env = parseIpcEnvelope(raw);
-                    const result = c.send(env);
-                    if (!result.ok) {
-                        finish(new Error(`nmh_mode: ipc send failed: ${result.error}`));
+    const connect = (reg) => {
+        if (reg.warning !== undefined) {
+            stderr.write(`[pwa-debug-host nmh] ${reg.warning}\n`);
+        }
+        stderr.write(`[pwa-debug-host nmh] registering extensionId=${reg.extensionId} instanceId=${reg.instanceId ?? '(none)'}\n`);
+        createIpcClient({
+            socketPath,
+            extensionId: reg.extensionId,
+            ...(reg.instanceId !== undefined && { instanceId: reg.instanceId }),
+            onEnvelope: onIpcEnvelope,
+            onClose: onIpcClose,
+        })
+            .then((c) => {
+            if (settled) {
+                c.close();
+                return;
+            }
+            client = c;
+            for (const env of queued.splice(0)) {
+                if (!forward(c, env))
+                    return;
+            }
+        })
+            .catch((err) => {
+            stderr.write(`[pwa-debug-host nmh] ipc connect failed: ${err.message}\n`);
+            finish(err);
+        });
+    };
+    const completeHandshake = (first) => {
+        if (handshakeDone || settled)
+            return;
+        handshakeDone = true;
+        if (handshakeTimer !== null)
+            clearTimeout(handshakeTimer);
+        const reg = resolveRegistration(originExtensionId, first);
+        if (reg.consumedFirst)
+            queued.shift();
+        connect(reg);
+    };
+    stdin.on('data', (chunk) => {
+        try {
+            const arr = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+            for (const raw of reader.push(arr)) {
+                const env = parseIpcEnvelope(raw);
+                if (client !== null) {
+                    if (!forward(client, env))
                         return;
-                    }
+                }
+                else {
+                    queued.push(env);
+                    if (!handshakeDone)
+                        completeHandshake(env);
                 }
             }
-            catch (err) {
-                finish(err);
-            }
-        });
-        stdin.once('end', () => {
-            stderr.write('[pwa-debug-host nmh] stdin EOF\n');
-            finish();
-        });
-        stdin.once('error', (err) => finish(err));
-    })
-        .catch((err) => {
-        stderr.write(`[pwa-debug-host nmh] ipc connect failed: ${err.message}\n`);
-        finish(err);
+        }
+        catch (err) {
+            finish(err);
+        }
     });
+    stdin.once('end', () => {
+        stderr.write('[pwa-debug-host nmh] stdin EOF\n');
+        finish();
+    });
+    stdin.once('error', (err) => finish(err));
+    handshakeTimer = setTimeout(() => completeHandshake(null), HANDSHAKE_TIMEOUT_MS);
 });
 
 var util;
@@ -4303,19 +5366,19 @@ const defaultStatePath = (env = process.env) => {
     }
     return xdgConfigPath('state.json', env);
 };
-const isStringArray$1 = (v) => Array.isArray(v) && v.every((x) => typeof x === 'string');
+const isStringArray = (v) => Array.isArray(v) && v.every((x) => typeof x === 'string');
 const parseHostState = (raw) => {
     if (!raw || typeof raw !== 'object') {
         throw new Error('host_state: state.json root is not an object');
     }
     const r = raw;
-    if (!isStringArray$1(r['extensionIds'])) {
+    if (!isStringArray(r['extensionIds'])) {
         throw new Error('host_state: extensionIds is not a string[]');
     }
     if (typeof r['lastUpdated'] !== 'string') {
         throw new Error('host_state: lastUpdated is not a string');
     }
-    if (!isStringArray$1(r['lastInstalledManifestPaths'])) {
+    if (!isStringArray(r['lastInstalledManifestPaths'])) {
         throw new Error('host_state: lastInstalledManifestPaths is not a string[]');
     }
     return {
@@ -4695,7 +5758,11 @@ const hostStatusHandler = async (_args, ctx) => {
         }
         const launcherPath = safeLauncherPath();
         const launcherOnDisk = launcherPath !== null && (await fileExists$4(launcherPath));
-        const activeConnections = ctx.ipcServer.listConnections();
+        const personaOf = new Map((ctx.personas?.() ?? []).flatMap((p) => p.connectionId !== undefined ? [[p.connectionId, p.name]] : []));
+        const activeConnections = ctx.ipcServer.listConnections().map((c) => {
+            const persona = personaOf.get(c.extensionId);
+            return persona !== undefined ? Object.freeze({ ...c, persona }) : c;
+        });
         const extensionConnections = activeConnections.filter((c) => c.kind !== 'cdp');
         const cdpConnections = activeConnections.filter((c) => c.kind === 'cdp');
         const data = {
@@ -4755,939 +5822,93 @@ const hostStatusTool = Object.freeze({
     handler: hostStatusHandler,
 });
 
-const B64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
-const encodeAsciiToBase64Url = (ascii) => {
-    let out = '';
-    let buffer = 0;
-    let bits = 0;
-    for (let i = 0; i < ascii.length; i++) {
-        buffer = (buffer << 8) | (ascii.charCodeAt(i) & 0xff);
-        bits += 8;
-        while (bits >= 6) {
-            bits -= 6;
-            out += B64_ALPHABET.charAt((buffer >> bits) & 0x3f);
-        }
-    }
-    if (bits > 0) {
-        out += B64_ALPHABET.charAt((buffer << (6 - bits)) & 0x3f);
-    }
-    return out;
+/**
+ * Sandbox profile-dir + extension-path resolution (pure).
+ *
+ * The persistent profile dir is deterministic (~/.pwa-debug/profiles/<browser>,
+ * or ~/.pwa-debug/profiles/named/<browser>/<name> for a named profile).
+ * The extension path is picked from an ordered candidate list — env override,
+ * a host-bundled location (populated by M17 packaging), then the monorepo
+ * sibling for dev — choosing the first that holds a LOADABLE unpacked extension
+ * (manifest.json AND a built entry script). The built-script check is what
+ * keeps the picker from selecting the extension SOURCE root, which carries a
+ * manifest.json but none of the rollup output it references (Chromium then
+ * fails the load with "Could not load javascript 'content-script.js'").
+ * All effects (HOME lookup, file existence) are passed in.
+ */
+/** Per-browser subdir under the sandbox profile root. */
+const PROFILE_SUBDIR = Object.freeze({
+    chrome: 'chrome',
+    chromium: 'chromium',
+    edge: 'edge',
+    brave: 'brave',
+    vivaldi: 'vivaldi',
+    opera: 'opera',
+});
+const PROFILE_NAME_PATTERN = /^[A-Za-z0-9_-]{1,32}$/;
+/**
+ * A named sandbox-persistent profile ('alice', 'bob-2', …): one dedicated
+ * profile per persona, so several sessions of the same browser can run at
+ * once. Path-safe by construction (no separators, no dots).
+ */
+// A 32-char a-p string is the shape of a bare extension id; a profile name
+// doubles as a tool target (extension_id: 'alice'), so it must never look
+// like one.
+const EXTENSION_ID_SHAPE = /^[a-p]{32}$/;
+const isValidProfileName = (value) => typeof value === 'string' &&
+    PROFILE_NAME_PATTERN.test(value) &&
+    !EXTENSION_ID_SHAPE.test(value);
+/** Subtree for named profiles: a sibling of the per-browser default dirs. */
+const NAMED_PROFILES_SUBDIR = 'named';
+/**
+ * ~/.pwa-debug/profiles/<browser> — stable across host restarts, or null
+ * without HOME. A named profile lives at
+ * ~/.pwa-debug/profiles/named/<browser>/<name>: never inside the default
+ * profile dir, so discarding that one cannot take the named ones with it.
+ */
+const persistentProfileDir = (browser, env, profileName) => {
+    if (!env.HOME || env.HOME.length === 0)
+        return null;
+    const root = join(env.HOME, '.pwa-debug', 'profiles');
+    return profileName === undefined
+        ? join(root, PROFILE_SUBDIR[browser])
+        : join(root, NAMED_PROFILES_SUBDIR, PROFILE_SUBDIR[browser], profileName);
 };
-const decodeBase64UrlToAscii = (s) => {
-    let out = '';
-    let buffer = 0;
-    let bits = 0;
-    for (let i = 0; i < s.length; i++) {
-        const ch = s.charAt(i);
-        const idx = B64_ALPHABET.indexOf(ch);
-        if (idx === -1)
-            return null;
-        buffer = (buffer << 6) | idx;
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            out += String.fromCharCode((buffer >> bits) & 0xff);
-        }
-    }
-    return out;
-};
-const encodeCursor = (parts) => {
-    const json = JSON.stringify({
-        sid: parts.sessionId,
-        seq: parts.sequenceNumber,
-    });
-    return encodeAsciiToBase64Url(json);
-};
-const decodeCursor = (cursor) => {
-    if (typeof cursor !== 'string' || cursor.length === 0) {
-        return { ok: false, error: 'cursor is empty' };
-    }
-    const json = decodeBase64UrlToAscii(cursor);
-    if (json === null) {
-        return { ok: false, error: 'cursor contains non-base64url characters' };
-    }
-    let parsed;
-    try {
-        parsed = JSON.parse(json);
-    }
-    catch {
-        return { ok: false, error: 'cursor payload is not valid JSON' };
-    }
-    if (parsed === null || typeof parsed !== 'object') {
-        return { ok: false, error: 'cursor payload is not an object' };
-    }
-    const obj = parsed;
-    if (typeof obj.sid !== 'string' || obj.sid.length === 0) {
-        return { ok: false, error: 'cursor.sid missing or not a non-empty string' };
-    }
-    if (typeof obj.seq !== 'number' ||
-        !Number.isFinite(obj.seq) ||
-        !Number.isInteger(obj.seq)) {
-        return { ok: false, error: 'cursor.seq missing or not a finite integer' };
-    }
-    return {
-        ok: true,
-        value: { sessionId: obj.sid, sequenceNumber: obj.seq },
-    };
-};
-
-const compilePatternList = (sources, fieldPathPrefix) => {
-    if (sources === undefined || sources.length === 0) {
-        return { ok: true, value: [] };
-    }
+/**
+ * Ordered extension-dir candidates, most-authoritative first:
+ *   1. PWA_DEBUG_EXTENSION_PATH (explicit override)
+ *   2. <hostDir>/extension (host-bundled dist — populated by M17 packaging)
+ *   3. <hostDir>/../extension/dist (monorepo sibling, dev)
+ */
+const defaultExtensionCandidates = (env, hostDir) => {
     const out = [];
-    let i = 0;
-    for (const src of sources) {
-        try {
-            out.push(new RegExp(src));
-        }
-        catch (e) {
-            return {
-                ok: false,
-                error: {
-                    kind: 'pattern_invalid',
-                    fieldPath: `${fieldPathPrefix}[${i}]`,
-                    error: e instanceof Error ? e.message : String(e),
-                },
-            };
-        }
-        i++;
+    if (env.PWA_DEBUG_EXTENSION_PATH && env.PWA_DEBUG_EXTENSION_PATH.length > 0) {
+        out.push(env.PWA_DEBUG_EXTENSION_PATH);
     }
-    return { ok: true, value: out };
-};
-const eventTextForPattern = (event) => {
-    try {
-        return JSON.stringify(event) ?? '';
-    }
-    catch {
-        return '';
-    }
-};
-const compileSourceFilter = (spec) => {
-    const includeResult = compilePatternList(spec?.pattern?.include, 'pattern.include');
-    if (!includeResult.ok)
-        return { ok: false, error: includeResult.error };
-    const excludeResult = compilePatternList(spec?.pattern?.exclude, 'pattern.exclude');
-    if (!excludeResult.ok)
-        return { ok: false, error: excludeResult.error };
-    const include = includeResult.value;
-    const exclude = excludeResult.value;
-    const levelSet = spec?.level !== undefined && spec.level.length > 0
-        ? new Set(spec.level)
-        : null;
-    const predicate = (event) => {
-        if (levelSet !== null) {
-            const lvl = event.level;
-            if (lvl === undefined || !levelSet.has(lvl))
-                return false;
-        }
-        if (include.length === 0 && exclude.length === 0)
-            return true;
-        const text = eventTextForPattern(event);
-        for (const re of exclude) {
-            if (re.test(text))
-                return false;
-        }
-        if (include.length > 0) {
-            let any = false;
-            for (const re of include) {
-                if (re.test(text)) {
-                    any = true;
-                    break;
-                }
-            }
-            if (!any)
-                return false;
-        }
-        return true;
-    };
-    return { ok: true, predicate };
-};
-
-/**
- * Cross-package settings vocabulary — the single source of truth for every
- * user-tunable setting in pwa-debug.
- *
- * Plug-ability invariant (M7): adding a new setting is exactly ONE line in
- * {@link SettingTypeMap} + ONE entry in {@link SETTINGS_SCHEMA}. The host
- * settings store, the settings.* MCP tools, and the extension settings cache
- * all iterate {@link settingKeys} / {@link getSettingEntry} — no key is ever
- * hardcoded — so a new key needs zero changes to any consumer's shape.
- *
- * Lives in @pwa-debug/shared so the host store and the (T3) extension cache
- * enforce identical key/value shapes at compile time via getSetting<K>.
- */
-/** Runtime tuple of every {@link CaptureKind}, for validation and introspection. */
-const CAPTURE_KINDS = [
-    'console',
-    'network',
-    'dom_mutations',
-    'lifecycle',
-    'store_change',
-    'replay',
-    'library_popup',
-    'page_error',
-    'sw_state',
-];
-// --- internal primitive guards (not exported; not part of the public surface) ---
-const isNonNegInt = (v) => typeof v === 'number' &&
-    Number.isFinite(v) &&
-    Number.isInteger(v) &&
-    v >= 0;
-const isBoolean = (v) => typeof v === 'boolean';
-/** A valid TCP port for remote debugging: integer in [1, 65535]. */
-const isPort = (v) => typeof v === 'number' &&
-    Number.isInteger(v) &&
-    v >= 1 &&
-    v <= 65535;
-const isStringArray = (v) => Array.isArray(v) && v.every((x) => typeof x === 'string');
-const isCaptureKindSubset = (v) => Array.isArray(v) &&
-    new Set(v).size === v.length &&
-    v.every((x) => CAPTURE_KINDS.includes(x));
-const isPlainObject$1 = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
-const isReadControlValue = (v) => {
-    if (!isPlainObject$1(v))
-        return false;
-    const allowed = CAPTURE_KINDS;
-    for (const [k, flag] of Object.entries(v)) {
-        if (!allowed.includes(k))
-            return false;
-        if (typeof flag !== 'boolean')
-            return false;
-    }
-    return true;
-};
-const isReadControlsRecord = (v) => {
-    if (!isPlainObject$1(v))
-        return false;
-    for (const value of Object.values(v)) {
-        if (!isReadControlValue(value))
-            return false;
-    }
-    return true;
-};
-const CONSOLE_LEVELS = [
-    'log',
-    'info',
-    'warn',
-    'error',
-    'debug',
-    'trace',
-];
-const isFilterPattern = (v) => {
-    if (!isPlainObject$1(v))
-        return false;
-    for (const [k, val] of Object.entries(v)) {
-        if (k !== 'include' && k !== 'exclude')
-            return false;
-        if (val === undefined)
-            continue;
-        if (!Array.isArray(val))
-            return false;
-        if (!val.every((x) => typeof x === 'string'))
-            return false;
-    }
-    return true;
-};
-const FILTER_SPEC_SOURCE_KEYS = ['level', 'pattern'];
-const isSourceFilterSpec = (v) => {
-    if (!isPlainObject$1(v))
-        return false;
-    for (const [k, val] of Object.entries(v)) {
-        if (!FILTER_SPEC_SOURCE_KEYS.includes(k))
-            return false;
-        if (val === undefined)
-            continue;
-        if (k === 'level') {
-            if (!Array.isArray(val))
-                return false;
-            if (!val.every((x) => typeof x === 'string' && CONSOLE_LEVELS.includes(x)))
-                return false;
-        }
-        else if (k === 'pattern') {
-            if (!isFilterPattern(val))
-                return false;
-        }
-    }
-    return true;
-};
-const isCaptureFiltersRecord = (v) => {
-    if (!isPlainObject$1(v))
-        return false;
-    const allowed = CAPTURE_KINDS;
-    for (const [k, val] of Object.entries(v)) {
-        if (!allowed.includes(k))
-            return false;
-        if (val === undefined)
-            continue;
-        if (!isSourceFilterSpec(val))
-            return false;
-    }
-    return true;
+    out.push(join(hostDir, 'extension'));
+    out.push(join(hostDir, '..', 'extension', 'dist'));
+    return Object.freeze(out);
 };
 /**
- * The schema as data. Frozen. THIS is the single const instance; every
- * consumer reaches it through {@link settingKeys} / {@link getSettingEntry}.
+ * Files that must BOTH exist for a dir to be a loadable unpacked extension: the
+ * manifest and a built entry script. Requiring the script rejects the extension
+ * source root (manifest.json present, rollup output absent) — the trap that made
+ * the launcher preload a dir Chromium couldn't actually load.
  */
-const SETTINGS_SCHEMA = Object.freeze({
-    'capture.memoryCutoffPerKind': {
-        key: 'capture.memoryCutoffPerKind',
-        type: 'number',
-        default: 5000,
-        scope: 'host',
-        description: 'Max events retained in memory per capture kind before eviction (overflow goes to disk when capture.diskSpill.enabled).',
-        validate: isNonNegInt,
-    },
-    'capture.diskSpill.enabled': {
-        key: 'capture.diskSpill.enabled',
-        type: 'boolean',
-        default: false,
-        scope: 'host',
-        description: 'When true, events evicted from the in-memory ring buffer are written to on-disk jsonl archives instead of dropped.',
-        validate: isBoolean,
-    },
-    'capture.diskSpill.archiveLongevityDays': {
-        key: 'capture.diskSpill.archiveLongevityDays',
-        type: 'number',
-        default: 7,
-        scope: 'host',
-        description: 'Age in days after which a disk archive file is pruned on the next pruner tick.',
-        validate: isNonNegInt,
-    },
-    'capture.diskSpill.maxBytes': {
-        key: 'capture.diskSpill.maxBytes',
-        type: 'number',
-        default: 100_000_000,
-        scope: 'host',
-        description: 'Total disk-archive byte cap; oldest archive files are evicted first when exceeded.',
-        validate: isNonNegInt,
-    },
-    'sites.allowlist': {
-        key: 'sites.allowlist',
-        type: 'string[]',
-        default: ['*'],
-        scope: 'both',
-        description: 'Glob patterns of origins/URLs the capture pipeline is permitted to record. Default ["*"] = all sites.',
-        validate: isStringArray,
-    },
-    'sites.blocklist': {
-        key: 'sites.blocklist',
-        type: 'string[]',
-        default: [],
-        scope: 'both',
-        description: 'Glob patterns of origins/URLs never captured; takes precedence over sites.allowlist.',
-        validate: isStringArray,
-    },
-    'capture.enabledKinds': {
-        key: 'capture.enabledKinds',
-        type: 'enum[]',
-        default: [
-            'console',
-            'network',
-            'dom_mutations',
-            'lifecycle',
-            'store_change',
-            'replay',
-            'library_popup',
-            'sw_state',
-        ],
-        scope: 'both',
-        description: 'Subset of capture kinds actively recorded. Empty = capture nothing.',
-        validate: isCaptureKindSubset,
-        enumValues: CAPTURE_KINDS,
-    },
-    'sites.readControls': {
-        key: 'sites.readControls',
-        type: 'record',
-        default: Object.freeze({}),
-        scope: 'both',
-        description: 'Per-site, per-kind read-permission overrides. Keys are glob patterns (same matcher as sites.allowlist); values are objects of CaptureKind→boolean flags. Missing flag = allowed; false denies that kind for matching URLs. Most-specific (longest) pattern wins per URL; ties broken lexicographically. Only DENIES events otherwise allowed by sites.allowlist + capture.enabledKinds — cannot re-enable what allowlist already rejected.',
-        validate: isReadControlsRecord,
-    },
-    'capture.filters': {
-        key: 'capture.filters',
-        type: 'record',
-        default: Object.freeze({}),
-        scope: 'both',
-        description: 'Per-kind source-side capture filters. Keys are CaptureKinds; values are wire FilterSpecs (level + pattern only — cursors and limit are seq-based, meaningful only on the host). When set, the capture chokepoint applies the compiled predicate BEFORE the event reaches the host buffer; rejected events are dropped at the source. Validation tightens the wire shape to source-applicable fields only.',
-        validate: isCaptureFiltersRecord,
-    },
-    'capture.stores.allowDispatch': {
-        key: 'capture.stores.allowDispatch',
-        type: 'boolean',
-        default: false,
-        scope: 'both',
-        description: 'When true, redux_dispatch (and forthcoming store-system dispatch tools) may write to the page-world store; when false (default), the dispatch tool rejects with an actionable next_steps[] hint. Gates the only write surface in the store-introspection family — reads (redux_get_state, redux_subscribe, redux_tail) are unaffected.',
-        validate: isBoolean,
-    },
-    'capture.sourceMap.enabled': {
-        key: 'capture.sourceMap.enabled',
-        type: 'boolean',
-        default: true,
-        scope: 'both',
-        description: 'When true (default), source_map_resolve fetches and resolves source maps to translate generated stack frames into original-source coordinates. When false, the tool returns errorResponse with a hint. M13 ships query-time resolution only; capture-time auto-annotation is deferred to M13.5.',
-        validate: isBoolean,
-    },
-    'launch.defaultPort': {
-        key: 'launch.defaultPort',
-        type: 'number',
-        default: 9222,
-        scope: 'host',
-        description: 'Default remote-debugging port used by pdl_launch_browser when no explicit `port` arg is given. 9222 is the chrome-devtools-mcp convention. Change it if 9222 is already in use on your machine.',
-        validate: isPort,
-    },
-});
-/**
- * All setting keys in stable schema-declaration order — the canonical
- * iteration order for defaults-merge and settings.list_schema.
- */
-const settingKeys = () => Object.keys(SETTINGS_SCHEMA);
-/**
- * Typed accessor for a single schema entry — the one DRY lookup point so a
- * future key change is a single schema edit, never a consumer change.
- */
-const getSettingEntry = (key) => SETTINGS_SCHEMA[key];
-/**
- * Central pure type-guard: validate an unknown value against a key's schema
- * validator. Single validation path shared by the host_settings store and the
- * settings.set MCP tool. Narrows `value` to SettingTypeMap[K] on true.
- */
-const validateSettingValue = (key, value) => getSettingEntry(key).validate(value);
-/**
- * Factory producing a fresh fully-materialized {@link SettingsRecord} of every
- * key's default. Array and plain-object defaults are cloned so the result
- * never aliases the frozen SETTINGS_SCHEMA. The base the host_settings store
- * merges over.
- */
-const defaultSettings = () => Object.fromEntries(settingKeys().map((k) => {
-    const d = getSettingEntry(k).default;
-    if (Array.isArray(d))
-        return [k, [...d]];
-    if (isPlainObject$1(d))
-        return [k, { ...d }];
-    return [k, d];
-}));
-
-// Single source of truth for the Path 7 pdl_* interaction action tools.
-//
-// Both the host (builds a ToolDef + Zod schema per entry) and the extension
-// (SW request routing + page-world dispatch) import this table, so tool names,
-// their dom_actions action kind, and their parameters stay in sync across
-// packages. Adding a tool = one entry here + (for new param shapes) the typed
-// param model below; the three generic layers need no per-tool code.
-const S = (key, required = false, description) => ({
-    key,
-    type: 'string',
-    ...(required ? { required } : {}),
-    ...(description !== undefined ? { description } : {}),
-});
-const N = (key, required = false, description) => ({
-    key,
-    type: 'number',
-    ...(required ? { required } : {}),
-    ...(description !== undefined ? { description } : {}),
-});
-const B = (key, description) => ({
-    key,
-    type: 'boolean',
-    ...(description !== undefined ? { description } : {}),
-});
-const ACTION_TOOL_SPECS = Object.freeze([
-    // --- discrete (pointer/keyboard) ---
-    { tool: 'pdl_click', action: 'click', params: [], summary: 'Click an element (full pointer/mouse event chain so React/Vue delegated onClick fires).' },
-    { tool: 'pdl_dblclick', action: 'dblclick', params: [], summary: 'Double-click an element.' },
-    { tool: 'pdl_fill', action: 'fill', params: [S('value', true, 'text to set')], summary: "Set an input/textarea/select value via the native setter + input/change (works with React controlled inputs)." },
-    { tool: 'pdl_submit', action: 'submit', params: [], summary: 'Submit the form owning the located element (requestSubmit).' },
-    { tool: 'pdl_hover', action: 'hover', params: [], summary: 'Hover an element (pointer/mouse over/enter/move).' },
-    { tool: 'pdl_focus', action: 'focus', params: [], summary: 'Focus an element.' },
-    { tool: 'pdl_blur', action: 'blur', params: [], summary: 'Blur an element.' },
-    { tool: 'pdl_check', action: 'check', params: [], summary: 'Check a checkbox/radio (idempotent; native click path so onChange fires).' },
-    { tool: 'pdl_uncheck', action: 'uncheck', params: [], summary: 'Uncheck a checkbox (idempotent).' },
-    { tool: 'pdl_select_option', action: 'selectOption', params: [S('value', false, 'option value'), S('label', false, 'visible option label')], summary: 'Select a <select> option by value or visible label (one required).' },
-    { tool: 'pdl_key_press', action: 'keyPress', params: [S('key', true, "a character or named key e.g. 'Enter','Tab','ArrowDown'")], summary: 'Press a single key on an element.' },
-    { tool: 'pdl_type_sequence', action: 'typeSequence', params: [S('value', true, 'string to type char-by-char')], summary: 'Type a string into an editable element char-by-char.' },
-    // --- gestures (pointer/touch) ---
-    { tool: 'pdl_drag', action: 'drag', params: [N('toX', false, 'destination viewport X'), N('toY', false, 'destination viewport Y'), S('targetSelector', false, 'CSS selector for the drop target (alternative to toX/toY)'), N('steps', false, 'pointermove steps (default 10)'), B('html5', 'also fire the native HTML5 drag/drop sequence with a DataTransfer')], summary: 'Drag the located element to a point (toX/toY) or onto targetSelector; pointer drag + optional HTML5 DnD.' },
-    { tool: 'pdl_scroll', action: 'scroll', params: [N('deltaX', false, 'horizontal scroll delta'), N('deltaY', false, 'vertical scroll delta'), B('intoView', 'scrollIntoView (centered) instead of by-delta')], summary: 'Scroll the located element by delta (dispatches wheel + scrollBy) or scrollIntoView.' },
-    { tool: 'pdl_swipe', action: 'swipe', params: [{ key: 'direction', type: 'enum', required: true, enum: ['up', 'down', 'left', 'right'], description: 'swipe direction' }, N('distance', false, 'px distance (default 100)'), N('steps', false, 'touchmove steps (default 10)')], summary: 'Swipe a touch across the located element in a direction.' },
-    { tool: 'pdl_tap', action: 'tap', params: [], summary: 'Tap (touchstart/touchend) the located element.' },
-    { tool: 'pdl_double_tap', action: 'doubleTap', params: [], summary: 'Double-tap the located element.' },
-    { tool: 'pdl_long_press', action: 'longPress', params: [N('duration', false, 'hold ms before release (default 500)')], summary: 'Long-press the located element (holds, then releases + contextmenu).' },
-    { tool: 'pdl_pinch', action: 'pinch', params: [N('scale', true, 'target scale: >1 zoom in, <1 zoom out'), N('steps', false, 'touchmove steps (default 10)')], summary: 'Pinch-zoom on the located element with two touches.' },
+const REQUIRED_EXTENSION_FILES = Object.freeze([
+    'manifest.json',
+    'content-script.js',
 ]);
-
-/**
- * Wire contract between the host and the page-world CDP bundle
- * (packages/extension/src/page-world-cdp.ts). Both sides import these, so a
- * rename cannot silently split them. Bump CDP_BRIDGE_VERSION on any change.
- */
-const CDP_BRIDGE_VERSION = 1;
-/** Created by the host with Runtime.addBinding before the bundle runs. */
-const CDP_EMIT_BINDING = '__pwaDebugCdpEmit';
-/** Page global the host calls through Runtime.evaluate. */
-const CDP_GLOBAL = '__pwaDebugCdp';
-
-// A bare javascript: URL would run script in the target page context on navigate;
-// reject it. Everything else (http(s), file:, about:, data:, chrome:, localhost
-// shorthand) is allowed — this is a debugging driver, not a sandbox.
-const JAVASCRIPT_SCHEME = /^javascript:/i;
-const HAS_SCHEME = /^[a-z][a-z0-9+.-]*:/i;
-/**
- * Normalize a caller-supplied navigation URL: trim, reject empty / javascript:,
- * and assume https:// when no scheme is given (so `example.com` works). Returns
- * null when the input is unusable so the caller can surface a clear error.
- * Shared by the extension (chrome.tabs) and the host (CDP Page.navigate) so both
- * navigation paths accept exactly the same URLs.
- */
-const normalizeUrl = (raw) => {
-    const trimmed = raw.trim();
-    if (trimmed.length === 0)
-        return null;
-    if (JAVASCRIPT_SCHEME.test(trimmed))
-        return null;
-    return HAS_SCHEME.test(trimmed) ? trimmed : `https://${trimmed}`;
+/** True when `dir` holds every REQUIRED_EXTENSION_FILES entry (existence injected). */
+const isLoadableExtensionDir = (dir, exists) => REQUIRED_EXTENSION_FILES.every((f) => exists(join(dir, f)));
+/** First candidate dir that holds a loadable unpacked extension, else null. */
+const pickExtensionPath = (candidates, isLoadable) => {
+    for (const dir of candidates) {
+        if (isLoadable(dir))
+            return dir;
+    }
+    return null;
 };
-
-const REGEX_SPECIALS = /[.+?^${}()|[\]\\]/g;
-const globToRegex = (pattern) => {
-    const escaped = pattern.replace(REGEX_SPECIALS, '\\$&').replace(/\*/g, '.*');
-    return new RegExp(`^${escaped}$`);
-};
-const matchesAnyGlob = (value, patterns) => patterns.some((p) => globToRegex(p).test(value));
-/**
- * Raw captured-event kinds (6) -> M7 capture categories (4).
- * The union side reflects the captured_event.ts kind discriminants.
- */
-const KIND_MAP = Object.freeze({
-    console: 'console',
-    fetch: 'network',
-    xhr: 'network',
-    websocket: 'network',
-    dom_mutation: 'dom_mutations',
-    lifecycle: 'lifecycle',
-    // App service-worker lifecycle: its own capture category + host buffer.
-    sw_state: 'sw_state',
-    store_change: 'store_change',
-    replay: 'replay',
-    library_popup: 'library_popup',
-});
-const eventKindToCaptureKind = (rawKind) => KIND_MAP[rawKind] ?? null;
-const isKindEnabled = (rawKind, enabledKinds) => {
-    const ck = eventKindToCaptureKind(rawKind);
-    if (ck === null)
-        return true; // unknown raw kinds default-allow (future-compat)
-    return enabledKinds.includes(ck);
-};
-const isUrlAllowed = (url, allowlist, blocklist) => {
-    if (matchesAnyGlob(url, blocklist))
-        return false; // blocklist wins
-    if (allowlist.length === 0)
-        return false; // explicit opt-in model
-    return matchesAnyGlob(url, allowlist);
-};
-/**
- * Pick the most-specific readControls entry whose glob pattern matches `url`.
- * Specificity = longest pattern string; ties broken by lexicographic order of
- * the pattern so the choice is deterministic. Returns undefined when no
- * pattern matches (caller treats as no restriction).
- */
-const pickMostSpecificReadControl = (url, controls) => {
-    let winnerPattern;
-    let winnerValue;
-    for (const [pattern, value] of Object.entries(controls)) {
-        if (!matchesAnyGlob(url, [pattern]))
-            continue;
-        if (winnerPattern === undefined) {
-            winnerPattern = pattern;
-            winnerValue = value;
-            continue;
-        }
-        if (pattern.length > winnerPattern.length ||
-            (pattern.length === winnerPattern.length && pattern < winnerPattern)) {
-            winnerPattern = pattern;
-            winnerValue = value;
-        }
-    }
-    return winnerValue;
-};
-/**
- * True iff the resolved readControls entry permits the given CaptureKind.
- * Missing flag = allowed (no restriction); explicit `false` denies. Undefined
- * control (no matching readControls entry) = allowed.
- */
-const isKindAllowedByReadControls = (kind, control) => control?.[kind] !== false;
-/**
- * True iff the per-kind capture.filters predicate (if configured) accepts the
- * event. No filter for the resolved kind => allow. compileSourceFilter ok:false
- * (malformed regex despite the schema validator) => fail-open (allow) so a
- * single bad filter cannot suppress all events of a kind.
- */
-const passesCaptureFilter = (event, captureKind, filters) => {
-    const spec = filters[captureKind];
-    if (spec === undefined)
-        return true;
-    const compiled = compileSourceFilter(spec);
-    if (!compiled.ok)
-        return true;
-    return compiled.predicate(event);
-};
-const shouldCaptureEvent = (event, settings) => {
-    if (!isKindEnabled(event.kind, settings['capture.enabledKinds'])) {
-        return false;
-    }
-    if (!isUrlAllowed(event.frameUrl, settings['sites.allowlist'], settings['sites.blocklist'])) {
-        return false;
-    }
-    const captureKind = eventKindToCaptureKind(event.kind);
-    if (captureKind === null)
-        return true; // unknown raw kinds default-allow
-    const control = pickMostSpecificReadControl(event.frameUrl, settings['sites.readControls']);
-    if (!isKindAllowedByReadControls(captureKind, control))
-        return false;
-    return passesCaptureFilter(event, captureKind, settings['capture.filters']);
-};
-
-/** Limits for caller-defined checks (layout_sweep custom_checks). */
-const CUSTOM_CHECK_LIMITS = Object.freeze({
-    max_checks: 20,
-    max_expression: 10_000,
-    /** Findings kept per check per view. */
-    max_findings: 100,
-});
-const NAME = /^[a-z][a-z0-9_]{0,39}$/;
-const isRecord$1 = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
-/**
- * Validate caller checks: an array of { name, expression }, names lowercase
- * snake_case (1-40 chars, starting with a letter) and unique, expressions
- * non-empty and at most max_expression chars, at most max_checks entries.
- * Pure. Whether an expression compiles is only known in the page.
- */
-const resolveCustomChecks = (input) => {
-    if (input === undefined)
-        return { ok: true, checks: [] };
-    if (!Array.isArray(input))
-        return { ok: false, error: 'custom_checks must be an array of { name, expression }' };
-    if (input.length > CUSTOM_CHECK_LIMITS.max_checks) {
-        return { ok: false, error: `custom_checks: at most ${CUSTOM_CHECK_LIMITS.max_checks} checks` };
-    }
-    const bad = input
-        .map((c, i) => {
-        if (!isRecord$1(c))
-            return `custom_checks[${i}] must be an object { name, expression }`;
-        const { name, expression } = c;
-        if (typeof name !== 'string' || !NAME.test(name)) {
-            return `custom_checks[${i}].name must be lowercase letters, digits and _ (1-40 chars, starting with a letter)`;
-        }
-        if (typeof expression !== 'string' || expression.trim() === '') {
-            return `custom_checks[${i}].expression (${name}) must be a non-empty string`;
-        }
-        if (expression.length > CUSTOM_CHECK_LIMITS.max_expression) {
-            return `custom_checks[${i}].expression (${name}) is longer than ${CUSTOM_CHECK_LIMITS.max_expression} characters`;
-        }
-        return null;
-    })
-        .find((e) => e !== null);
-    if (bad !== undefined && bad !== null)
-        return { ok: false, error: bad };
-    const checks = input.map((c) => Object.freeze({ name: c['name'], expression: c['expression'] }));
-    const names = checks.map((c) => c.name);
-    const dup = names.find((n, i) => names.indexOf(n) !== i);
-    if (dup !== undefined)
-        return { ok: false, error: `custom_checks: duplicate name "${dup}"` };
-    return { ok: true, checks: Object.freeze(checks) };
-};
-
-/** Built-in unresolved-copy patterns (spec §6.1 text_patterns). */
-const DEFAULT_CHECKS = Object.freeze({
-    page_overflow_x: { enabled: true },
-    offscreen: { enabled: true },
-    // WCAG 2.2 AA 2.5.8 target size (minimum). 44/48 = platform guidelines.
-    tap_target: { enabled: true, min: 24 },
-    pinned_visible: { enabled: true, pinned_selectors: [] },
-    text_clipped: { enabled: true },
-    edge_contact: { enabled: true, min_inset: 4 },
-    ring_clipped: { enabled: true, min_px: 1 },
-    text_patterns: { enabled: true, extra: [] },
-    errors: { enabled: true },
-    // Off: gradients and images make the effective background approximate.
-    contrast: { enabled: false },
-});
-const mergeCheck = (key, input) => {
-    const base = DEFAULT_CHECKS[key];
-    const given = input[key];
-    if (given === undefined)
-        return base;
-    if (typeof given === 'boolean')
-        return { ...base, enabled: given };
-    return { ...base, enabled: true, ...given };
-};
-/** Returns the first regex source that does not compile, or null. */
-const compiles = (source) => {
-    try {
-        new RegExp(source, 'g');
-        return true;
-    }
-    catch {
-        return false;
-    }
-};
-const findInvalidPattern = (sources) => sources.find((s) => !compiles(s)) ?? null;
-const inRange = (n, lo, hi) => typeof n === 'number' && Number.isFinite(n) && n >= lo && n <= hi;
-/**
- * Merge a caller's partial check config over DEFAULT_CHECKS and validate the
- * knobs (tap min 1..200 px, edge inset 0..64 px, ring cut 1..64 px, extra patterns compile,
- * pinned selectors are strings). Pure: same input, same result.
- */
-const resolveChecksConfig = (input) => {
-    const src = input ?? {};
-    const config = Object.freeze({
-        page_overflow_x: mergeCheck('page_overflow_x', src),
-        offscreen: mergeCheck('offscreen', src),
-        tap_target: mergeCheck('tap_target', src),
-        pinned_visible: mergeCheck('pinned_visible', src),
-        text_clipped: mergeCheck('text_clipped', src),
-        edge_contact: mergeCheck('edge_contact', src),
-        ring_clipped: mergeCheck('ring_clipped', src),
-        text_patterns: mergeCheck('text_patterns', src),
-        errors: mergeCheck('errors', src),
-        contrast: mergeCheck('contrast', src),
-    });
-    if (!inRange(config.tap_target.min, 1, 200)) {
-        return { ok: false, error: 'checks.tap_target.min must be a number from 1 to 200 (CSS px)' };
-    }
-    if (!inRange(config.edge_contact.min_inset, 0, 64)) {
-        return { ok: false, error: 'checks.edge_contact.min_inset must be a number from 0 to 64 (CSS px)' };
-    }
-    if (!inRange(config.ring_clipped.min_px, 1, 64)) {
-        return { ok: false, error: 'checks.ring_clipped.min_px must be a number from 1 to 64 (CSS px)' };
-    }
-    const extra = config.text_patterns.extra;
-    if (!Array.isArray(extra) || extra.some((p) => typeof p !== 'string')) {
-        return { ok: false, error: 'checks.text_patterns.extra must be an array of regex source strings' };
-    }
-    const bad = findInvalidPattern(extra);
-    if (bad !== null) {
-        return { ok: false, error: `checks.text_patterns.extra: invalid regex ${JSON.stringify(bad)}` };
-    }
-    const pinned = config.pinned_visible.pinned_selectors;
-    if (!Array.isArray(pinned) || pinned.some((p) => typeof p !== 'string')) {
-        return { ok: false, error: 'checks.pinned_visible.pinned_selectors must be an array of CSS selectors' };
-    }
-    return { ok: true, config };
-};
-
-const DEFAULT_MAX_VIEWS = 2000;
-const HARD_MAX_VIEWS = 10000;
-const MAX_PAGES = 200;
-const DEFAULT_WIDTHS = [360, 390, 430];
-const DEFAULT_HEIGHT = 800;
-const DEFAULT_DPR = 2;
-const DEFAULT_SCHEMES = ['light', 'dark'];
-const RESERVED_VARS = new Set(['state', 'scheme', 'page', 'width', 'height', 'viewport']);
-const DIM_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
-/** Absolute URL for a page entry: absolute as given, or resolved against base_url. Null when unusable. */
-const resolvePageUrl = (page, baseUrl) => {
-    const p = page.trim();
-    if (p.length === 0 || /^javascript:/i.test(p))
-        return null;
-    try {
-        return baseUrl !== undefined ? new URL(p, baseUrl).href : new URL(p).href;
-    }
-    catch {
-        return null;
-    }
-};
-/** Every combination of the extra dimensions, in declaration order. No dimensions → [{}]. */
-const crossDimensions = (dims) => Object.entries(dims ?? {}).reduce((combos, [name, values]) => combos.flatMap((c) => values.map((v) => ({ ...c, [name]: v }))), [{}]);
-const toViewportSpec = (v) => ({
-    width: Math.round(v.width),
-    height: Math.round(v.height ?? DEFAULT_HEIGHT),
-    dpr: v.dpr ?? DEFAULT_DPR,
-    mobile: v.mobile ?? true,
-});
-/** Viewports given by the caller, or the defaults: phones start with their own size. */
-const defaultViewports = (target) => [
-    ...(target === 'phone' ? [null] : []),
-    ...DEFAULT_WIDTHS.map((width) => toViewportSpec({ width })),
-];
-const validViewport = (v) => Number.isFinite(v.width) &&
-    v.width >= 120 &&
-    v.width <= 3840 &&
-    (v.height === undefined || (Number.isFinite(v.height) && v.height >= 120 && v.height <= 4320)) &&
-    (v.dpr === undefined || (Number.isFinite(v.dpr) && v.dpr > 0 && v.dpr <= 5));
-const checkDimensions = (dims) => {
-    const bad = Object.entries(dims ?? {}).find(([name, values]) => !DIM_NAME.test(name) ||
-        RESERVED_VARS.has(name) ||
-        !Array.isArray(values) ||
-        values.length === 0 ||
-        values.some((v) => typeof v !== 'string'));
-    return bad === undefined
-        ? null
-        : `states.dimensions.${bad[0]}: name must be an identifier other than ${[...RESERVED_VARS].join('/')}, with a non-empty array of string values`;
-};
-/**
- * Validate a sweep request and resolve its defaults into a plan. States are
- * discovered per page at run time, so estimated_views counts one state per
- * page; the runner re-checks max_views once each page's states are known.
- */
-const planSweep = (input) => {
-    if (input.pages.length === 0)
-        return { ok: false, error: 'pages must list at least one page' };
-    if (input.pages.length > MAX_PAGES)
-        return { ok: false, error: `pages lists more than ${MAX_PAGES} pages` };
-    const resolved = input.pages.map((p) => resolvePageUrl(p, input.base_url));
-    const badIndex = resolved.findIndex((u) => u === null);
-    if (badIndex >= 0) {
-        return {
-            ok: false,
-            error: `pages[${badIndex}] ${JSON.stringify(input.pages[badIndex])} is not an absolute URL${input.base_url === undefined ? ' (pass base_url to use relative paths)' : ` and does not resolve against base_url`}`,
-        };
-    }
-    const given = input.viewports;
-    if (given !== undefined && (given.length === 0 || !given.every(validViewport))) {
-        return { ok: false, error: 'viewports: each needs width 120-3840, optional height 120-4320 and dpr 0-5' };
-    }
-    const viewports = given === undefined ? defaultViewports(input.target) : given.map(toViewportSpec);
-    const schemes = input.color_schemes ?? DEFAULT_SCHEMES;
-    if (schemes.length === 0)
-        return { ok: false, error: 'color_schemes must not be empty' };
-    const dimError = checkDimensions(input.states?.dimensions);
-    if (dimError !== null)
-        return { ok: false, error: dimError };
-    const maxViews = input.max_views ?? DEFAULT_MAX_VIEWS;
-    if (!Number.isInteger(maxViews) || maxViews < 1 || maxViews > HARD_MAX_VIEWS) {
-        return { ok: false, error: `max_views must be an integer from 1 to ${HARD_MAX_VIEWS}` };
-    }
-    const dimCombos = crossDimensions(input.states?.dimensions);
-    const pages = resolved;
-    const estimated = pages.length * viewports.length * schemes.length * dimCombos.length;
-    if (estimated > maxViews) {
-        return {
-            ok: false,
-            error: `the sweep plans at least ${estimated} views (pages × viewports × schemes × dimensions), over max_views ${maxViews}. Narrow it or raise max_views (up to ${HARD_MAX_VIEWS}).`,
-        };
-    }
-    return {
-        ok: true,
-        plan: {
-            target: input.target,
-            pages,
-            viewports,
-            schemes,
-            dimCombos,
-            ...(input.states !== undefined ? { states: input.states } : {}),
-            max_views: maxViews,
-            estimated_views: estimated,
-        },
-    };
-};
-/** Short page name for labels: the last path segment, else the host. */
-const LABEL_MAX = 60;
-/** Short stable tag for opaque URLs (data:, blob:), so labels stay readable. */
-const shortHash = (s) => ([...s].reduce((h, c) => ((h * 33) ^ c.charCodeAt(0)) >>> 0, 5381)).toString(36);
-const pageLabel = (url) => {
-    if (/^(data|blob|javascript|about):/i.test(url))
-        return `${url.split(':')[0]}:${shortHash(url)}`;
-    try {
-        const u = new URL(url);
-        const last = u.pathname.split('/').filter(Boolean).pop();
-        const label = last ?? u.host;
-        return label.length > LABEL_MAX ? `${label.slice(0, LABEL_MAX - 1)}…` : label;
-    }
-    catch {
-        return url.length > LABEL_MAX ? `${url.slice(0, LABEL_MAX - 1)}…` : url;
-    }
-};
-/** "4.30-sign-in.html@360 create/es/dark"; a native phone viewport reads "@device". */
-const viewLabel = (page, viewport, scheme, state, dims) => {
-    const parts = [state, ...Object.values(dims), scheme].filter((p) => p.length > 0);
-    return `${pageLabel(page)}@${viewport === null ? 'device' : viewport.width} ${parts.join('/')}`;
-};
-/**
- * Views for one page once its states are known, ordered for the runner:
- * viewport (one emulation change) → scheme → dimension combo → state.
- */
-const planPageViews = (plan, page, states) => {
-    const keys = states.length === 0 ? [''] : states;
-    return plan.viewports.flatMap((viewport) => plan.schemes.flatMap((scheme) => plan.dimCombos.flatMap((dims) => keys.map((state) => ({
-        page,
-        viewport,
-        scheme,
-        state,
-        dims,
-        label: viewLabel(page, viewport, scheme, state, dims),
-    })))));
-};
-/** Variables a state driver sees for one view (spec §4). */
-const viewVars = (view, actual) => ({
-    ...view.dims,
-    state: view.state,
-    scheme: view.scheme,
-    page: view.page,
-    width: String(view.viewport?.width ?? actual.width),
-    height: String(view.viewport?.height ?? actual.height),
-});
-/** Fill {name} placeholders from vars (URI-encoded); unknown names are left as written. */
-const expandTemplate = (template, vars) => template.replace(/\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (whole, name) => {
-    const v = vars[name];
-    return v === undefined ? whole : encodeURIComponent(v);
-});
-
-/**
- * Signature used for grouping: digit runs become '#' and whitespace collapses,
- * so "card-12 \"Item 3\"" and "card-7 \"Item 4\"" are the same problem.
- */
-const normalizeSignature = (signature) => signature.replace(/\d+/g, '#').replace(/\s+/g, ' ').trim();
-const groupKey = (f) => `${f.check}|${normalizeSignature(f.signature)}`;
-const addTo = (acc, f, whereCap) => {
-    if (acc === undefined)
-        return { first: f, count: 1, pages: [f.page], where: [f.where] };
-    return {
-        first: acc.first,
-        count: acc.count + 1,
-        pages: acc.pages.includes(f.page) ? acc.pages : [...acc.pages, f.page],
-        where: acc.where.length < whereCap && !acc.where.includes(f.where)
-            ? [...acc.where, f.where]
-            : acc.where,
-    };
-};
-const toGroup = (a) => ({
-    check: a.first.check,
-    signature: normalizeSignature(a.first.signature),
-    message: a.first.message,
-    count: a.count,
-    pages: a.pages,
-    where: a.where,
-    ...(a.first.rect !== undefined ? { rect: a.first.rect } : {}),
-});
-/**
- * Collapse located findings into distinct problems keyed by check + normalized
- * element signature. Most frequent first; ties by check then signature, so the
- * order is stable. The first occurrence supplies the message and rect.
- */
-const groupFindings = (findings, opts = {}) => {
-    const whereCap = opts.whereCap ?? 5;
-    const byKey = findings.reduce((m, f) => {
-        const k = groupKey(f);
-        return m.set(k, addTo(m.get(k), f, whereCap));
-    }, new Map());
-    return [...byKey.values()]
-        .map(toGroup)
-        .sort((a, b) => b.count - a.count ||
-        a.check.localeCompare(b.check) ||
-        a.signature.localeCompare(b.signature));
-};
-/** Totals for the result header: raw problems, distinct groups, raw count per check. */
-const summarizeFindings = (findings, groups) => ({
-    problems: findings.length,
-    groups: groups.length,
-    by_check: findings.reduce((acc, f) => ({ ...acc, [f.check]: (acc[f.check] ?? 0) + 1 }), {}),
-});
-/** Keep the first `cap` groups inline; report how many were left for the report file. */
-const capGroups = (groups, cap = 50) => ({
-    groups: groups.slice(0, cap),
-    omitted: Math.max(0, groups.length - cap),
-});
 
 /**
  * Pick the connection a tool call goes to. `argId` (the tools' extension_id
@@ -5696,14 +5917,37 @@ const capGroups = (groups, cap = 50) => ({
 const resolveTarget$1 = (ctx, argId) => {
     const conns = ctx.ipcServer.listConnections();
     if (argId !== undefined) {
-        const found = conns.find((c) => c.extensionId === argId);
-        if (!found) {
+        if (conns.some((c) => c.extensionId === argId)) {
+            return { ok: true, extensionId: argId };
+        }
+        // A persona name (the profileName of a named sandbox-persistent launch).
+        const named = (ctx.personas?.() ?? []).filter((p) => p.name === argId);
+        if (named.length > 0) {
+            const r = resolvePersona(argId, named, new Set(conns.map((c) => c.extensionId)));
+            if (!r.ok)
+                for (const port of r.relearnPorts)
+                    ctx.relearnPersona?.(port);
+            return r.ok ? { ok: true, extensionId: r.extensionId } : { ok: false, error: r.error };
+        }
+        // A bare extension id still works while exactly one browser profile runs
+        // that extension; with several, the caller must pick a connection id.
+        const byBase = conns.filter((c) => c.extensionId !== argId && baseExtensionIdOf(c.extensionId) === argId);
+        if (byBase.length === 1) {
+            return { ok: true, extensionId: byBase[0].extensionId };
+        }
+        if (byBase.length > 1) {
             return {
                 ok: false,
-                error: `no connected NMH for extension_id=${argId} (no extension or CDP connection has that id; host_status lists activeConnections)`,
+                error: `extension_id=${argId} is connected from ${byBase.length} browser profiles; pass one connection id: ${byBase.map((c) => c.extensionId).join(', ')}`,
             };
         }
-        return { ok: true, extensionId: argId };
+        const personaHint = isValidProfileName(argId)
+            ? ` If '${argId}' is a persona, no running browser is recorded under that profileName (never launched, or closed): launch or re-attach it with pdl_launch_browser({ mode: 'sandbox-persistent', profileName: '${argId}', port: <its port> }).`
+            : '';
+        return {
+            ok: false,
+            error: `no connected NMH for extension_id=${argId} (no extension or CDP connection has that id; host_status lists activeConnections).${personaHint}`,
+        };
     }
     if (conns.length === 0) {
         return { ok: false, error: 'no NMH connected (no extension or CDP connection is live)' };
@@ -5711,10 +5955,55 @@ const resolveTarget$1 = (ctx, argId) => {
     if (conns.length > 1) {
         return {
             ok: false,
-            error: `multiple NMH connections (${conns.length} live extension/CDP connections); pass extension_id explicitly (an extension id or a CDP connection id from host_status activeConnections)`,
+            error: `multiple NMH connections (${conns.length} live extension/CDP connections); pass extension_id explicitly (a persona name such as 'alice' for a named profile, or a connection id from host_status activeConnections)`,
         };
     }
     return { ok: true, extensionId: conns[0].extensionId };
+};
+const describeBinding = (b) => b.port !== undefined
+    ? `${b.browser}, port ${b.port}`
+    : `named ${b.browser} connection ${b.connectionId ?? '?'}`;
+const isNamed = (b) => b.source === 'named';
+/**
+ * Pick the live connection behind a persona name. `bindings` are the named
+ * launches with that name (one per browser that has such a profile); `live`
+ * the connection ids connected now. On a miss, relearnPorts names the
+ * launches whose connection id should be read again (not learned yet, or
+ * stale because the profile was recreated).
+ */
+const resolvePersona = (name, bindings, live) => {
+    const connected = bindings.filter((b) => b.connectionId !== undefined && live.has(b.connectionId));
+    if (connected.length === 1) {
+        return { ok: true, extensionId: connected[0].connectionId };
+    }
+    if (connected.length > 1) {
+        return {
+            ok: false,
+            error: `persona '${name}' is open in ${connected.length} browsers (${connected.map(describeBinding).join('; ')}); pass the connection id instead: ${connected.map((b) => b.connectionId).join(', ')}`,
+            relearnPorts: [],
+        };
+    }
+    const relearnPorts = bindings.flatMap((b) => !isNamed(b) && b.port !== undefined ? [b.port] : []);
+    const where = bindings.map(describeBinding).join('; ');
+    if (bindings.every(isNamed)) {
+        return {
+            ok: false,
+            error: `'${name}' names connection ${bindings.map((b) => b.connectionId).join(', ')}, which is no longer connected (a re-attached CDP page or phone tab gets a new id). Attach again, then pdl_name_connection({ name: '${name}', connection_id: '<new id>' }).`,
+            relearnPorts,
+        };
+    }
+    const launched = bindings.find((b) => !isNamed(b) && b.port !== undefined);
+    return bindings.some((b) => !isNamed(b) && b.connectionId === undefined)
+        ? {
+            ok: false,
+            error: `persona '${name}' (${where}) was launched but its extension connection is not identified yet; retry in a few seconds (host_status lists connections meanwhile).`,
+            relearnPorts,
+        }
+        : {
+            ok: false,
+            error: `persona '${name}' (${where}) is not connected: the browser was closed or its extension is still reconnecting. Relaunch it with pdl_launch_browser({ mode: 'sandbox-persistent', profileName: '${name}', port: ${launched?.port ?? '<its port>'} }).`,
+            relearnPorts,
+        };
 };
 
 const cdpError = (kind, message, code) => Object.assign(new Error(message), {
@@ -6134,6 +6423,15 @@ const TEMP_PROFILE_PREFIX = 'pwa-debug-';
  * graceful shutdown cleans its own, so survivors imply a SIGKILL/crash.
  */
 const filterTempProfileNames = (names) => names.filter((n) => n.startsWith(TEMP_PROFILE_PREFIX));
+/** Grace period before boot reclaim may delete a temp dir (see below). */
+const TEMP_RECLAIM_MIN_AGE_MS = 60_000;
+/**
+ * Which lingering sandbox-temp dirs a booting host may delete: no process
+ * still holds them, and they are older than the grace period. The age check
+ * covers the window where another host has just created a dir but its browser
+ * has not started yet (nothing references it so far).
+ */
+const selectReclaimableTempProfiles = (entries, minAgeMs = TEMP_RECLAIM_MIN_AGE_MS) => Object.freeze(entries.filter((e) => !e.inUse && e.ageMs >= minAgeMs).map((e) => e.dir));
 const createTempCleanupRegistry = (deps) => {
     const dirs = new Set();
     return Object.freeze({
@@ -6141,15 +6439,33 @@ const createTempCleanupRegistry = (deps) => {
             dirs.add(dir);
         },
         cleanupAll: () => {
+            const removed = [];
+            const kept = [];
             for (const dir of dirs) {
+                let inUse = false;
+                try {
+                    inUse = deps.isInUse?.(dir) ?? false;
+                }
+                catch {
+                    // unknown → treat as free, the pre-existing behaviour
+                }
+                if (inUse) {
+                    kept.push(dir);
+                    continue;
+                }
                 try {
                     deps.removeDir(dir);
+                    removed.push(dir);
                 }
                 catch {
                     // best-effort; a lingering temp dir is acceptable across crashes.
                 }
             }
             dirs.clear();
+            return Object.freeze({
+                removed: Object.freeze(removed),
+                kept: Object.freeze(kept),
+            });
         },
         list: () => Object.freeze([...dirs]),
     });
@@ -6173,9 +6489,41 @@ const PROFILE_TYPES = [
  * supersedes any prior record for it (keeps the list bounded across restarts).
  * Result is ordered newest-last.
  */
-const mergeLaunch = (records, rec) => Object.freeze([...records.filter((r) => r.port !== rec.port), rec]);
+const mergeLaunch = (records, rec) => {
+    const prior = records.find((r) => r.port === rec.port);
+    // Re-attaching to the SAME profile on the same port (pid null: nothing was
+    // spawned) is still the browser we launched earlier: keep its pid so
+    // pdl_close_browser can still terminate it, and its learned connection id
+    // when this attach did not learn one.
+    const sameProfile = prior !== undefined &&
+        rec.userDataDir !== undefined &&
+        prior.userDataDir === rec.userDataDir;
+    const merged = sameProfile && rec.pid === null
+        ? Object.freeze({
+            ...rec,
+            pid: prior.pid,
+            ...(rec.connectionId === undefined && prior.connectionId !== undefined
+                ? { connectionId: prior.connectionId }
+                : {}),
+        })
+        : rec;
+    return Object.freeze([...records.filter((r) => r.port !== rec.port), merged]);
+};
 /** Drop the record for `port` (port is the unique key — see mergeLaunch). */
 const removeLaunch = (records, port) => Object.freeze(records.filter((r) => r.port !== port));
+/** The launches started with a profileName, as persona bindings. */
+const namedLaunches = (records) => Object.freeze(records.flatMap((r) => r.profileName === undefined
+    ? []
+    : [
+        Object.freeze({
+            name: r.profileName,
+            browser: r.browser,
+            port: r.port,
+            ...(r.connectionId !== undefined ? { connectionId: r.connectionId } : {}),
+        }),
+    ]));
+/** Set connectionId on the record for `port`, leaving the others untouched. */
+const withConnectionId = (records, port, connectionId) => Object.freeze(records.map((r) => r.port === port ? Object.freeze({ ...r, connectionId }) : r));
 /**
  * Validate persisted JSON back into LaunchRecords, dropping malformed entries
  * (a corrupt launches.json must never crash boot). Non-array input → [].
@@ -6199,6 +6547,8 @@ const parseLaunchRecords = (raw) => {
         const pid = o['pid'];
         const browserUrl = o['browserUrl'];
         const userDataDir = o['userDataDir'];
+        const profileName = o['profileName'];
+        const connectionId = o['connectionId'];
         out.push(Object.freeze({
             browser: o['browser'],
             profileType: o['profileType'],
@@ -6206,6 +6556,8 @@ const parseLaunchRecords = (raw) => {
             pid: typeof pid === 'number' ? pid : null,
             browserUrl: typeof browserUrl === 'string' ? browserUrl : null,
             ...(typeof userDataDir === 'string' ? { userDataDir } : {}),
+            ...(typeof profileName === 'string' ? { profileName } : {}),
+            ...(typeof connectionId === 'string' ? { connectionId } : {}),
             launchedAt: o['launchedAt'],
         }));
     }
@@ -6223,69 +6575,11 @@ const createLaunchRegistry = (deps) => {
             records = removeLaunch(records, port);
             deps.persist?.(records);
         },
+        setConnectionId: (port, connectionId) => {
+            records = withConnectionId(records, port, connectionId);
+            deps.persist?.(records);
+        },
     });
-};
-
-/**
- * Sandbox profile-dir + extension-path resolution (pure).
- *
- * The persistent profile dir is deterministic (~/.pwa-debug/profiles/<browser>).
- * The extension path is picked from an ordered candidate list — env override,
- * a host-bundled location (populated by M17 packaging), then the monorepo
- * sibling for dev — choosing the first that holds a LOADABLE unpacked extension
- * (manifest.json AND a built entry script). The built-script check is what
- * keeps the picker from selecting the extension SOURCE root, which carries a
- * manifest.json but none of the rollup output it references (Chromium then
- * fails the load with "Could not load javascript 'content-script.js'").
- * All effects (HOME lookup, file existence) are passed in.
- */
-/** Per-browser subdir under the sandbox profile root. */
-const PROFILE_SUBDIR = Object.freeze({
-    chrome: 'chrome',
-    chromium: 'chromium',
-    edge: 'edge',
-    brave: 'brave',
-    vivaldi: 'vivaldi',
-    opera: 'opera',
-});
-/** ~/.pwa-debug/profiles/<browser> — stable across host restarts, or null without HOME. */
-const persistentProfileDir = (browser, env) => env.HOME && env.HOME.length > 0
-    ? join(env.HOME, '.pwa-debug', 'profiles', PROFILE_SUBDIR[browser])
-    : null;
-/**
- * Ordered extension-dir candidates, most-authoritative first:
- *   1. PWA_DEBUG_EXTENSION_PATH (explicit override)
- *   2. <hostDir>/extension (host-bundled dist — populated by M17 packaging)
- *   3. <hostDir>/../extension/dist (monorepo sibling, dev)
- */
-const defaultExtensionCandidates = (env, hostDir) => {
-    const out = [];
-    if (env.PWA_DEBUG_EXTENSION_PATH && env.PWA_DEBUG_EXTENSION_PATH.length > 0) {
-        out.push(env.PWA_DEBUG_EXTENSION_PATH);
-    }
-    out.push(join(hostDir, 'extension'));
-    out.push(join(hostDir, '..', 'extension', 'dist'));
-    return Object.freeze(out);
-};
-/**
- * Files that must BOTH exist for a dir to be a loadable unpacked extension: the
- * manifest and a built entry script. Requiring the script rejects the extension
- * source root (manifest.json present, rollup output absent) — the trap that made
- * the launcher preload a dir Chromium couldn't actually load.
- */
-const REQUIRED_EXTENSION_FILES = Object.freeze([
-    'manifest.json',
-    'content-script.js',
-]);
-/** True when `dir` holds every REQUIRED_EXTENSION_FILES entry (existence injected). */
-const isLoadableExtensionDir = (dir, exists) => REQUIRED_EXTENSION_FILES.every((f) => exists(join(dir, f)));
-/** First candidate dir that holds a loadable unpacked extension, else null. */
-const pickExtensionPath = (candidates, isLoadable) => {
-    for (const dir of candidates) {
-        if (isLoadable(dir))
-            return dir;
-    }
-    return null;
 };
 
 /**
@@ -6467,6 +6761,32 @@ const extensionSwWsUrl = (targets) => {
     }
     return null;
 };
+/**
+ * Every loaded-extension service-worker target's webSocketDebuggerUrl, in
+ * list order. With isolateExtensions:false other extensions run beside
+ * pwa-debug, so callers that need OUR worker probe each one.
+ */
+const extensionSwWsUrls = (targets) => Object.freeze(targets.flatMap((t) => {
+    const one = extensionSwWsUrl([t]);
+    return one === null ? [] : [one];
+}));
+/** Expression evaluated in an extension SW to read pwa-debug's identity. */
+const INSTANCE_PROBE_EXPRESSION = "chrome.storage.local.get('pwaDebugInstanceId').then((r) => ({ extensionId: chrome.runtime.id, instanceId: r.pwaDebugInstanceId ?? null }))";
+/**
+ * Parse INSTANCE_PROBE_EXPRESSION's returnByValue result. Null for another
+ * extension's worker (no pwa-debug instance id) or a worker that has not
+ * created its id yet.
+ */
+const parseInstanceProbe = (value) => {
+    if (value === null || typeof value !== 'object')
+        return null;
+    const o = value;
+    return typeof o.extensionId === 'string' &&
+        o.extensionId.length > 0 &&
+        isValidInstanceId(o.instanceId)
+        ? Object.freeze({ extensionId: o.extensionId, instanceId: o.instanceId })
+        : null;
+};
 
 /**
  * Snap-confinement native-messaging support.
@@ -6508,9 +6828,15 @@ const snapPackageForBrowser = (browser) => LINUX_SNAP.find((b) => b.name === bro
  * excludes, so the browser exits instantly. The snap's own common dir is
  * writable from inside confinement. Null without HOME.
  */
-const snapSandboxProfileDir = (snapPackage, env) => env.HOME
-    ? join(env.HOME, 'snap', snapPackage, 'common', 'pwa-debug-profile')
-    : null;
+const snapSandboxProfileDir = (snapPackage, env, profileName) => {
+    if (!env.HOME)
+        return null;
+    const common = join(env.HOME, 'snap', snapPackage, 'common');
+    // Named profiles: ~/snap/<pkg>/common/pwa-debug-profiles/<name>.
+    return profileName === undefined
+        ? join(common, 'pwa-debug-profile')
+        : join(common, 'pwa-debug-profiles', profileName);
+};
 /** Absolute path of the per-snap IPC socket (under the snap-common host dir). */
 const snapSocketPath = (snapPackage, env) => {
     const dir = snapHostDir(snapPackage, env);
@@ -6716,7 +7042,7 @@ const makeTempProfileDir = () => mkdtempSync(join(tmpdir(), TEMP_PROFILE_PREFIX)
  * snap-common dir already exists (the snap is installed). Native/flatpak keep
  * the ~/.pwa-debug layout. Returns null when the dir can't be resolved.
  */
-const resolveSandboxProfileDir = (browser, mode, packaging, env) => {
+const resolveSandboxProfileDir = (browser, mode, packaging, env, profileName) => {
     if (packaging === 'snap') {
         const pkg = snapPackageForBrowser(browser);
         if (!pkg || !env.HOME)
@@ -6725,27 +7051,75 @@ const resolveSandboxProfileDir = (browser, mode, packaging, env) => {
             const common = join(env.HOME, 'snap', pkg, 'common');
             return mkdtempSync(join(common, TEMP_PROFILE_PREFIX));
         }
-        return snapSandboxProfileDir(pkg, env);
+        return snapSandboxProfileDir(pkg, env, profileName);
     }
     return mode === 'sandbox-temp'
         ? makeTempProfileDir()
-        : persistentProfileDir(browser, env);
+        : persistentProfileDir(browser, env, profileName);
 };
 /**
- * Absolute paths of sandbox-temp profile dirs lingering under os.tmpdir() from
- * a previous run. Graceful shutdown removes its own, so any survivors imply a
- * crash/SIGKILL. Warn-only at boot: mkdtemp names don't identify the owning
- * host process, so auto-removal could delete a concurrently-running host's
- * active profile. Never throws (a missing/unreadable tmpdir yields []).
+ * True while some running process (the browser and its children) still has
+ * the profile dir on its command line. Synchronous twin of
+ * profileDirReferenced for the exit handler, which cannot await. pgrep exits
+ * 1 when nothing matches; any failure (no pgrep, e.g. Windows) → false.
  */
-const findLingeringTempProfiles = () => {
+const profileDirReferencedSync = (dir) => {
+    try {
+        return execFileSync('pgrep', ['-f', escapeForPgrep(dir)], {
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'ignore'],
+        }).trim().length > 0;
+    }
+    catch {
+        return false;
+    }
+};
+const listLingeringTempProfiles = () => {
     try {
         const base = tmpdir();
-        return filterTempProfileNames(readdirSync(base)).map((n) => join(base, n));
+        const now = Date.now();
+        return filterTempProfileNames(readdirSync(base)).flatMap((n) => {
+            const dir = join(base, n);
+            try {
+                const st = statSync(dir);
+                if (!st.isDirectory())
+                    return [];
+                return [{ dir, ageMs: now - st.mtimeMs, inUse: profileDirReferencedSync(dir) }];
+            }
+            catch {
+                return [];
+            }
+        });
     }
     catch {
         return [];
     }
+};
+/**
+ * Boot-time sweep of sandbox-temp dirs from earlier hosts: delete those no
+ * process holds any more (their browser has exited) once past the grace
+ * period; keep the rest, including ones a browser that outlived its host is
+ * still using. Never throws.
+ */
+const reclaimLingeringTempProfiles = () => {
+    const entries = listLingeringTempProfiles();
+    const reclaimable = new Set(selectReclaimableTempProfiles(entries));
+    const removed = [];
+    const kept = [];
+    for (const e of entries) {
+        if (!reclaimable.has(e.dir)) {
+            kept.push(e.dir);
+            continue;
+        }
+        try {
+            rmSync(e.dir, { recursive: true, force: true });
+            removed.push(e.dir);
+        }
+        catch {
+            kept.push(e.dir);
+        }
+    }
+    return Object.freeze({ removed: Object.freeze(removed), kept: Object.freeze(kept) });
 };
 // Lazy module-singleton temp-cleanup registry: created on first sandbox-temp
 // launch, with process signal handlers installed exactly once.
@@ -6755,6 +7129,8 @@ const getTempRegistry = () => {
         return tempRegistry;
     const registry = createTempCleanupRegistry({
         removeDir: (dir) => rmSync(dir, { recursive: true, force: true }),
+        // A browser that outlives the host keeps its profile (it is detached).
+        isInUse: profileDirReferencedSync,
     });
     const onSignal = () => {
         registry.cleanupAll();
@@ -6951,6 +7327,75 @@ const refreshExtensionImpl = async (port) => {
         await sleep$1(REFRESH_POLL_INTERVAL_MS);
     }
     return false;
+};
+/**
+ * Evaluate `expression` (awaiting a returned promise) in a CDP target and
+ * resolve its returnByValue result; undefined on error, exception or timeout.
+ * Uses Node's global WebSocket (Node >= 22).
+ */
+const cdpEvaluateValue = (wsUrl, expression) => new Promise((resolveP) => {
+    let settled = false;
+    let ws = null;
+    const finish = (v) => {
+        if (settled)
+            return;
+        settled = true;
+        clearTimeout(timer);
+        try {
+            ws?.close();
+        }
+        catch {
+            /* ignore */
+        }
+        resolveP(v);
+    };
+    const timer = setTimeout(() => finish(undefined), 2000);
+    try {
+        ws = new WebSocket(wsUrl);
+        ws.addEventListener('open', () => {
+            ws?.send(JSON.stringify({
+                id: 1,
+                method: 'Runtime.evaluate',
+                params: { expression, awaitPromise: true, returnByValue: true },
+            }));
+        });
+        ws.addEventListener('message', (ev) => {
+            try {
+                const msg = JSON.parse(String(ev.data));
+                if (msg.id !== 1)
+                    return;
+                finish(msg.result?.exceptionDetails ? undefined : msg.result?.result?.value);
+            }
+            catch {
+                finish(undefined);
+            }
+        });
+        ws.addEventListener('close', () => finish(undefined));
+        ws.addEventListener('error', () => finish(undefined));
+    }
+    catch {
+        finish(undefined);
+    }
+});
+const IDENTIFY_POLL_ATTEMPTS = 20;
+const IDENTIFY_POLL_INTERVAL_MS = 300;
+/**
+ * The pwa-debug extension connection id (extId#instanceId) of the browser on
+ * a debug port, read from its service worker's chrome.storage over CDP. Polls
+ * while the port binds and the worker creates its instance id (~6s max);
+ * probes every extension worker, since other extensions may run beside ours.
+ * Null when none answered in time. Never throws.
+ */
+const identifyConnectionImpl = async (port) => {
+    for (let i = 0; i < IDENTIFY_POLL_ATTEMPTS; i += 1) {
+        for (const wsUrl of extensionSwWsUrls(await fetchCdpTargets(port))) {
+            const probe = parseInstanceProbe(await cdpEvaluateValue(wsUrl, INSTANCE_PROBE_EXPRESSION));
+            if (probe)
+                return connectionIdOf(probe.extensionId, probe.instanceId);
+        }
+        await sleep$1(IDENTIFY_POLL_INTERVAL_MS);
+    }
+    return null;
 };
 /** Production LaunchSandboxDeps: probe + spawn reused, temp dirs auto-tracked. */
 const defaultSandboxDeps = () => Object.freeze({
@@ -9257,7 +9702,7 @@ const installCaveatLines = (installs) => installs
     .filter((i) => i.kind !== 'registry' && i.caveat)
     .map((i) => `${i.browser} (${i.kind}): ${i.caveat}`);
 const dedupe$2 = (xs) => [...new Set(xs)];
-const inputSchema$W = { extension_id: stringType().min(1) };
+const inputSchema$Y = { extension_id: stringType().min(1) };
 const hostRegisterExtensionHandler = async (args) => {
     try {
         const statePath = defaultStatePath();
@@ -9361,7 +9806,7 @@ const hostRegisterExtensionHandler = async (args) => {
 const hostRegisterExtensionTool = Object.freeze({
     name: 'host_register_extension',
     description: "Registers an extension ID as an allowed origin for the pwa-debug native messaging host. Detects every Chromium-family install on this machine — Linux native packages, Linux snap (Chromium), Linux flatpak (any vendor), macOS Application Support, Windows HKCU registry — and writes the host manifest into each one. Also drops an install-time launcher script (POSIX sh / Windows .bat) that embeds an absolute node path so the host spawns correctly under sandboxed/stripped PATH (snap, flatpak). Idempotent. ID DISCOVERY: read the pwa-debug service-worker console via chrome-devtools-mcp — the SW logs `[pwa-debug/sw] id=<id>` on every boot. NEVER invent an ID. After this returns requiresReload:true, the user must reload the extension at chrome://extensions for Chrome to re-validate allowed_origins. If next_steps mentions a flatpak caveat, surface it to the user verbatim.",
-    inputSchema: inputSchema$W,
+    inputSchema: inputSchema$Y,
     handler: hostRegisterExtensionHandler,
 });
 
@@ -9377,7 +9822,7 @@ const fileExists$2 = async (p) => {
     }
 };
 const dedupe$1 = (xs) => [...new Set(xs)];
-const inputSchema$V = { extension_id: stringType().min(1) };
+const inputSchema$X = { extension_id: stringType().min(1) };
 const hostUnregisterExtensionHandler = async (args) => {
     try {
         const statePath = defaultStatePath();
@@ -9461,7 +9906,7 @@ const hostUnregisterExtensionHandler = async (args) => {
 const hostUnregisterExtensionTool = Object.freeze({
     name: 'host_unregister_extension',
     description: "Removes an extension ID from the pwa-debug host manifest allowed_origins. If at least one ID remains, manifests are rewritten with the new union; if the last ID is removed, manifests are deleted entirely (Windows HKCU keys cleared too). Use to recycle stale IDs after a manifest key change in dev. Idempotent: removing an already-absent ID returns removed:false with no side effects.",
-    inputSchema: inputSchema$V,
+    inputSchema: inputSchema$X,
     handler: hostUnregisterExtensionHandler,
 });
 
@@ -9498,7 +9943,7 @@ const fileExists$1 = async (p) => {
     }
 };
 const dedupe = (xs) => [...new Set(xs)];
-const inputSchema$U = { confirm: literalType('reset') };
+const inputSchema$W = { confirm: literalType('reset') };
 const hostResetHandler = async (_args) => {
     try {
         const statePath = defaultStatePath();
@@ -9539,7 +9984,7 @@ const hostResetHandler = async (_args) => {
 const hostResetTool = Object.freeze({
     name: 'host_reset',
     description: 'DESTRUCTIVE: removes ALL registered extension IDs and deletes every per-browser host manifest (POSIX files + Windows HKCU keys + the shared %APPDATA% manifest JSON). Requires confirm:"reset" to invoke (a typed safety guard). Inform the user before calling. Use only when starting setup from scratch.',
-    inputSchema: inputSchema$U,
+    inputSchema: inputSchema$W,
     handler: hostResetHandler,
 });
 
@@ -9805,7 +10250,11 @@ const isIntakePayload = (v) => {
 const dispatchCapturesEvent = (registry, extensionId, env, hooks) => {
     if (env.tool !== CAPTURES_EVENT_TOOL)
         return;
-    if (env.extensionId !== undefined && env.extensionId !== extensionId) {
+    // The extension stamps its bare chrome.runtime.id; the connection id may
+    // carry a per-profile instance suffix (extId#instanceId).
+    if (env.extensionId !== undefined &&
+        env.extensionId !== extensionId &&
+        env.extensionId !== baseExtensionIdOf(extensionId)) {
         hooks?.onMismatch?.(`dispatchCapturesEvent: envelope.extensionId=${env.extensionId} does not match connection.extensionId=${extensionId}; dropping`);
         return;
     }
@@ -9916,7 +10365,7 @@ const stripTabId = (payload) => {
 };
 
 const SESSION_PING_TIMEOUT_MS = 5000;
-const inputSchema$T = {
+const inputSchema$V = {
     extension_id: stringType().min(1).optional(),
 };
 const PAGE_WORLD_ERROR_CODES = new Set([
@@ -10076,12 +10525,12 @@ const sessionPingHandler = async (args, ctx) => {
 const sessionPingTool = Object.freeze({
     name: 'session_ping',
     description: "Sends a ping through the full MCP → IPC → NMH → SW → CS → page-world chain and returns round-trip metadata: { hostVersion, extensionVersion, attachedTabId, extensionId, latencyMs, pageWorld, pageWorldError?, pageWorldErrorMessage?, pageWorldSelfHealed? }. pageWorld is { url, title, readyState } read live from the active tab's MAIN-world page-world script. pageWorld is null with pageWorldError set (a typed code: cs_not_attached_refresh_tab | page_blocks_scripts | page_world_blocked | restricted_url | no_active_tab | cs_inject_failed) when the SW round-trip succeeded but the page-bridge half failed. The SW also auto-recovers tabs that loaded before the extension reload by programmatically re-injecting the content script and page-world bundle — when this works, pageWorld is populated and pageWorldSelfHealed:true. The tool's next_steps[] field carries imperative, code-specific guidance the AI should relay verbatim to the user. With no args, targets the single connected NMH (errors if zero or multiple). Pass extension_id to target a specific extension. CALL host_status FIRST to see which extensions are currently connected.",
-    inputSchema: inputSchema$T,
+    inputSchema: inputSchema$V,
     handler: sessionPingHandler,
 });
 
 const RECENT_EVENTS_TIMEOUT_MS = 5000;
-const inputSchema$S = {
+const inputSchema$U = {
     extension_id: stringType().min(1).optional(),
     kinds: arrayType(stringType()).optional(),
     since_ms: numberType().optional(),
@@ -10152,7 +10601,7 @@ const recentEventsHandler = async (args, ctx) => {
 const recentEventsTool = Object.freeze({
     name: 'recent_events',
     description: "Returns recent CapturedEvents from the extension's SW-side ring buffer (in-memory, lost on SW restart; M11 will add cross-restart persistence). Each event has shape: { kind, ts, frameUrl, frameKey, ...kind-specific-fields } where kind is 'console' (currently) or 'fetch'/'xhr'/'websocket' (M9 Task 8). Filters: kinds=['console','fetch'] restricts to listed kinds; since_ms is a strict greater-than ts cutoff; limit caps the result to the most-recent N (default 50, hard max = SW bufferSize). Returns { extensionId, events, stats: { totalReceived, perKind, bufferSize } }. With no extension_id, targets the single connected NMH (errors if zero or multiple). CALL host_status FIRST to see which extensions are connected, and session_ping to confirm the page-bridge half is healthy on the active tab.",
-    inputSchema: inputSchema$S,
+    inputSchema: inputSchema$U,
     handler: recentEventsHandler,
 });
 
@@ -10866,7 +11315,7 @@ const tailErrorToResponse = (err) => {
     }
 };
 
-const inputSchema$R = {
+const inputSchema$T = {
     extension_id: stringType().min(1).optional(),
     filter: filterSchema,
 };
@@ -10922,13 +11371,13 @@ const consoleTailHandler = async (args, ctx) => {
 const consoleTailTool = Object.freeze({
     name: 'console_tail',
     description: "Tail the host-side console ring buffer for a target extension with cursor pagination + FilterSpec. Returns { entries: ConsoleEntry[]; cursor: Cursor|null; hasMore: bool }. Each ConsoleEntry has page-world fields (ts, frameUrl, frameKey, level, args, optional stack) intersected with host fields (receivedAt, sessionId, extensionId, sequenceNumber) plus a per-entry cursor. Top-level cursor = newest entry's cursor for forward pagination via filter.since. With no extension_id, targets the single connected NMH (errors if zero or multiple). FilterSpec (all optional): level=ConsoleLevel[] (log|info|warn|error|debug|trace); pattern={include?: regex sources[], exclude?: regex sources[]}; since/until=opaque cursor strings; limit=int 1..1000 (default 200). Errors carry kind in next_steps so AI can self-correct: cursor_invalid, cursor_session_mismatch, pattern_invalid, limit_invalid.",
-    inputSchema: inputSchema$R,
+    inputSchema: inputSchema$T,
     handler: consoleTailHandler,
 });
 
 const EVALUATE_IPC_TIMEOUT_MS = 5000;
 const EVALUATE_MAX_EXPRESSION_TIMEOUT_MS = 3500;
-const inputSchema$Q = {
+const inputSchema$S = {
     extension_id: stringType().min(1).optional(),
     tab_id: numberType().int().optional(),
     expression: stringType().min(1),
@@ -11026,11 +11475,11 @@ const evaluateHandler = async (args, ctx) => {
 const evaluateTool = Object.freeze({
     name: 'evaluate',
     description: "Evaluate a JavaScript expression in the page (MAIN world) via the page-bridge — NO CDP, so this coexists with the user's open DevTools (chrome-devtools-mcp's evaluate_script cannot). Sees framework globals (window.React, __REACT_DEVTOOLS_GLOBAL_HOOK__, store hooks, etc.) that the SW and content script cannot reach. Args: { extension_id?, tab_id?, expression: non-empty string, timeout_ms?: <=3500ms (default 3000), await_promise? }. Returns { extensionId, tabId, value?, truncated?, durationMs, error? } where value is serialized with a 16KB cap (DOM nodes/functions/promises/errors become { __type: ... } tags; cycles become { __type: 'Cycle' }). When await_promise=true and the expression returns a thenable, races resolution against timeout_ms. error{message,stack?} is populated for syntax errors, sync throws, async rejects, and timeouts — the call still returns ok:true so AI can introspect failure detail. Expression mode only (single expression, no statements; same as DevTools console expression eval). With no extension_id/tab_id, targets the single connected NMH and the active tab. CALL host_status FIRST to see which extensions are connected.",
-    inputSchema: inputSchema$Q,
+    inputSchema: inputSchema$S,
     handler: evaluateHandler,
 });
 
-const inputSchema$P = {
+const inputSchema$R = {
     extension_id: stringType().min(1).optional(),
     filter: filterSchema,
 };
@@ -11086,11 +11535,11 @@ const networkTailHandler = async (args, ctx) => {
 const networkTailTool = Object.freeze({
     name: 'network_tail',
     description: "Tail the host-side network ring buffer (fetch + xhr + websocket events) for a target extension with cursor pagination + FilterSpec. Returns { entries: NetworkEntry[]; cursor: Cursor|null; hasMore: bool }. Each NetworkEntry is discriminated by kind: 'fetch' | 'xhr' (request/response/error phases correlated by captureId, with method, url, headers, status, body, durationMs; xhr adds responseType) | 'websocket' (subkind=open|frame|close|error, connectionId, url, direction=send|receive, frameType=text|binary, data, code, reason). All carry host fields (receivedAt, sessionId, extensionId, sequenceNumber) plus per-entry cursor. With no extension_id, targets the single connected NMH (errors if zero or multiple). FilterSpec (all optional): pattern={include?: regex sources[], exclude?: regex sources[]} matches against JSON.stringify of each entry; since/until=opaque cursor strings; limit=int 1..1000 (default 200); level applies only to console events and returns empty entries when set on the network buffer; selectors reserved for DOM tail tools. Errors carry kind in next_steps for AI self-correction.",
-    inputSchema: inputSchema$P,
+    inputSchema: inputSchema$R,
     handler: networkTailHandler,
 });
 
-const inputSchema$O = {
+const inputSchema$Q = {
     extension_id: stringType().min(1).optional(),
     include_nested: booleanType().optional(),
     filter: filterSchema,
@@ -11166,7 +11615,7 @@ const popupTailHandler = async (args, ctx) => {
 const popupTailTool = Object.freeze({
     name: 'popup_tail',
     description: "Tail the host-side library_popup ring buffer (injected library widgets/popups: WalletConnect, RainbowKit, ConnectKit, Privy, and generic shadow/portal overlays) for a target extension with cursor pagination + FilterSpec. Returns { entries: PopupEntry[]; cursor: Cursor|null; hasMore: bool }. Each PopupEntry carries page-world fields (ts, frameUrl, frameKey, popupId, phase=appeared|updated|disappeared, detection=shadow|portal, library tag ('unknown' when no signature matched), host{tagName, id?, classes?, selector}, role=primary|nested, parentPopupId, and on appeared/updated a state snapshot {visible, title?, text?, buttons?[{label,role}], content?, truncated?} of the widget content) plus host fields (receivedAt, sessionId, extensionId, sequenceNumber) and a per-entry cursor. By DEFAULT only PRIMARY popups are returned — one entry per logical widget — so a component-heavy modal (e.g. a Reown/WalletConnect modal built from ~50 nested shadow-DOM web components) surfaces as a SINGLE popup instead of dozens. Pass include_nested=true to also return the nested component events; each nested entry's parentPopupId points at its enclosing popup so you can reconstruct the widget tree. popupId is stable across a popup's appeared→updated→disappeared lifecycle. With no extension_id, targets the single connected NMH (errors if zero or multiple). FilterSpec (all optional): pattern={include?: regex sources[], exclude?: regex sources[]} matches JSON.stringify of each entry (use it to filter by library, e.g. include:['walletconnect']); since/until=opaque cursor strings; limit=int 1..1000 (default 200); level is ignored (popup events have no console-level field). Errors carry kind in next_steps for AI self-correction.",
-    inputSchema: inputSchema$O,
+    inputSchema: inputSchema$Q,
     handler: popupTailHandler,
 });
 
@@ -11361,7 +11810,7 @@ const correlatePopupFailures = (input) => {
     return reports;
 };
 
-const inputSchema$N = {
+const inputSchema$P = {
     extension_id: stringType().min(1).optional(),
     include_all: booleanType().optional(),
     include_nested: booleanType().optional(),
@@ -11405,11 +11854,11 @@ const popupFailuresHandler = async (args, ctx) => {
 const popupFailuresTool = Object.freeze({
     name: 'popup_failures',
     description: "Surface auth/connect FAILURES from library popups for a target extension. Correlates each tracked popup's in-widget failure (PopupState.failure/alerts captured by popup_tail's producer) with the console errors and failed network requests (fetch/xhr phase 'error' | status>=400 | status===0, websocket 'error') that fired during that popup's open window, matched by frameKey. Returns { reports: PopupFailureReport[] }, each: { popupId, library, detection, frameKey, role=primary|nested, parentPopupId, reason?, alerts?, window{from,to,open}, console[{level,text,ts,sequenceNumber}], network[{kind,url?,method?,status?,phase?,ts,sequenceNumber}] }. reason precedence = in-widget failure text > first uncaught page error (window error/unhandledrejection) > first console error (structured-logger args unwrapped to msg/message) > network error. Each report also carries errors[] (uncaught page errors in the window). By DEFAULT only PRIMARY popups WITH a failure signal are returned — one report per logical widget, so a component-heavy modal (e.g. a Reown/WalletConnect modal of ~hundreds of nested web components) yields ONE failure report, not hundreds. The primary's window already aggregates the whole widget's console/network errors by frameKey. Pass include_nested=true to also report nested component popups (each carries parentPopupId), include_all=true to include primary windows without a failure signal, or popup_id to filter to one. With no extension_id, targets the single connected NMH (errors if zero or multiple). Read-only.",
-    inputSchema: inputSchema$N,
+    inputSchema: inputSchema$P,
     handler: popupFailuresHandler,
 });
 
-const inputSchema$M = {
+const inputSchema$O = {
     extension_id: stringType().min(1).optional(),
     filter: filterSchema,
 };
@@ -11463,7 +11912,7 @@ const errorTailHandler = async (args, ctx) => {
 const errorTailTool = Object.freeze({
     name: 'error_tail',
     description: "Tail the host-side page_error ring buffer for a target extension with cursor pagination + FilterSpec. page_error events are UNCAUGHT failures captured app-/framework-agnostically: a window 'error' (ErrorEvent / window.onerror, subkind='error') or an 'unhandledrejection' (a rejected promise the app did not catch, subkind='unhandledrejection'). Returns { entries: PageErrorEntry[]; cursor: Cursor|null; hasMore: bool }. Each entry: { kind:'page_error', subkind, message, name?, stack?, source?(url:line:col), ts, frameUrl, frameKey, ...host fields, cursor }. Use this to see thrown errors and rejected promises (including wallet/connect rejections that bubble) without the app having to log them. NOTE: errors an app fully handles in try/catch do NOT surface here. With no extension_id, targets the single connected NMH (errors if zero or multiple). FilterSpec (all optional): pattern.include/exclude=regex sources matched against each entry's JSON (e.g. include:['rejected','cancelled']); since/until=opaque cursors; limit=int 1..1000 (default 200); level is ignored (page errors have no level field).",
-    inputSchema: inputSchema$M,
+    inputSchema: inputSchema$O,
     handler: errorTailHandler,
 });
 
@@ -11555,7 +12004,7 @@ const stopRecording = async (extensionId, stoppedAt, env) => {
     };
 };
 
-const inputSchema$L = {
+const inputSchema$N = {
     action: enumType(['start', 'stop', 'status']),
     label: stringType().min(1).optional(),
     extension_id: stringType().min(1).optional(),
@@ -11595,7 +12044,7 @@ const popupRecordHandler = async (args, ctx) => {
 const popupRecordTool = Object.freeze({
     name: 'popup_record',
     description: "Bounded, intent-driven recording of the library_popup event stream for a target extension. action='start' subscribes to the extension's capture intake and buffers EVERY library_popup event (primary + nested, in arrival order) in memory — immune to ring-buffer eviction — until action='stop', which persists the stream to <config>/pwa-debug/popup-recordings/<label>/events.jsonl (+ meta.json) and returns { path, count }. action='status' reports the active recording { active, label, startedAt, count }. Forward-only: only events between start and stop are recorded — start with intent, perform the interactions, stop, then view with popup_replay. One recording per extension (start while active returns the in-progress one). Optional label (defaults to rec-<timestamp>); optional extension_id (defaults to the single connected NMH). Use this to capture a specific debugging episode for sequential review instead of always-on noise.",
-    inputSchema: inputSchema$L,
+    inputSchema: inputSchema$N,
     handler: popupRecordHandler,
 });
 
@@ -11712,7 +12161,7 @@ const listRecordings = async (env) => {
     return out;
 };
 
-const inputSchema$K = {
+const inputSchema$M = {
     label: stringType().min(1).optional(),
     mode: enumType(['flat', 'primary', 'tree']).optional(),
     offset: numberType().int().min(0).optional(),
@@ -11744,12 +12193,12 @@ const popupReplayHandler = async (args, _ctx) => {
 const popupReplayTool = Object.freeze({
     name: 'popup_replay',
     description: "Read back a popup recording captured by popup_record. With no label, lists available recordings on disk ({label, count, startedAt, stoppedAt}). With a label, projects the recorded library_popup events three ways via `mode`: 'primary' (default — only role!=='nested' events, one stream per logical widget; paginated by offset/limit), 'flat' (the raw full-fidelity sequence including nested components; paginated), or 'tree' (a hierarchy of popup nodes — primary roots with nested children attached by parentPopupId, each node summarizing popupId/role/library/detection/host/phases). Reads from <config>/pwa-debug/popup-recordings/<label>/events.jsonl. Use it to review a recorded debugging episode sequentially or hierarchically. Read-only.",
-    inputSchema: inputSchema$K,
+    inputSchema: inputSchema$M,
     handler: popupReplayHandler,
 });
 
 const REACT_TREE_IPC_TIMEOUT_MS = 5000;
-const inputSchema$J = {
+const inputSchema$L = {
     extension_id: stringType().min(1).optional(),
     tab_id: numberType().int().optional(),
     root_index: numberType().int().nonnegative().optional(),
@@ -11853,12 +12302,12 @@ const reactTreeHandler = async (args, ctx) => {
 const reactTreeTool = Object.freeze({
     name: 'react_tree',
     description: "Return the React component tree of the active (or specified) tab as a structured ReactTreeNode[]. Each node has { stableId, displayName, key?, hasState, hasHooks, children } where stableId is a re-render-stable component identity (path + displayName + key/index). Args: { extension_id?, tab_id?, root_index?: pick one root (default: all), depth_limit?: max depth (default 8, cap 64), max_nodes?: total cap (default 200, cap 5000) }. Returns { extensionId, tabId, roots, truncated, rootCount }. truncated:true means the walk hit depth_limit or max_nodes; re-call with a tighter root_index or higher caps. Pass any node's stableId to react_get_state for that component's props/state/hooks. Runs in page-world (MAIN world) via the page-bridge — no CDP, coexists with the user's DevTools. CALL host_status FIRST to see which extensions are connected.",
-    inputSchema: inputSchema$J,
+    inputSchema: inputSchema$L,
     handler: reactTreeHandler,
 });
 
 const REACT_GET_STATE_IPC_TIMEOUT_MS = 5000;
-const inputSchema$I = {
+const inputSchema$K = {
     extension_id: stringType().min(1).optional(),
     tab_id: numberType().int().optional(),
     stable_id: stringType().min(1),
@@ -11950,12 +12399,12 @@ const reactGetStateHandler = async (args, ctx) => {
 const reactGetStateTool = Object.freeze({
     name: 'react_get_state',
     description: "Return the props, state, and hooks of a single React component identified by stable_id (obtained from a prior react_tree call). Args: { extension_id?, tab_id?, stable_id: required non-empty string, root_index?: number=0 (must match the root used to compute the id), include_props?: bool=true, include_hooks?: bool=true }. Returns { extensionId, tabId, stableId, displayName, key?, props?, state?, hooks?: SerializedHook[], truncated? }. SerializedHook entries: { type: 'state'|'memo'|'effect'|'ref'|'custom'; index; value?; deps?; truncated? }. Tool-level error when stable_id no longer resolves — in that case re-call react_tree to refresh ids. Runs in page-world via the page-bridge — no CDP, coexists with the user's DevTools. CALL host_status FIRST to see connections.",
-    inputSchema: inputSchema$I,
+    inputSchema: inputSchema$K,
     handler: reactGetStateHandler,
 });
 
 const REACT_FIND_BY_TEXT_IPC_TIMEOUT_MS = 5000;
-const inputSchema$H = {
+const inputSchema$J = {
     extension_id: stringType().min(1).optional(),
     tab_id: numberType().int().optional(),
     pattern: stringType().min(1),
@@ -12057,12 +12506,12 @@ const reactFindByTextHandler = async (args, ctx) => {
 const reactFindByTextTool = Object.freeze({
     name: 'react_find_by_text',
     description: "Find React components whose rendered host-node text matches a regex. Args: { extension_id?, tab_id?, pattern: required regex source string (compiled with new RegExp — no flags, case-sensitive), exact?: bool=false (true = regex must match the FULL trimmed text of the component’s host node; false = substring match), root_index?: limit to one React root (default: all), max_matches?: cap (default 20, max 500) }. Returns { extensionId, tabId, matches: { stableId, displayName, key?, matchedText }[], truncated, rootCount }. Feed any stableId into react_get_state for that component’s props/state/hooks. Tool-level error on an invalid regex pattern. Runs in page-world via the page-bridge — no CDP, coexists with the user’s DevTools. CALL host_status FIRST to see which extensions are connected.",
-    inputSchema: inputSchema$H,
+    inputSchema: inputSchema$J,
     handler: reactFindByTextHandler,
 });
 
 const REACT_FIND_BY_ROLE_IPC_TIMEOUT_MS = 5000;
-const inputSchema$G = {
+const inputSchema$I = {
     extension_id: stringType().min(1).optional(),
     tab_id: numberType().int().optional(),
     role: stringType().min(1),
@@ -12164,12 +12613,12 @@ const reactFindByRoleHandler = async (args, ctx) => {
 const reactFindByRoleTool = Object.freeze({
     name: 'react_find_by_role',
     description: "Find React components whose rendered host node has a given ARIA role, optionally narrowed by an accessible-name regex. Args: { extension_id?, tab_id?, role: required ARIA role string (e.g. 'button','link','heading','navigation','region','textbox','checkbox','img' — matched against an explicit role attribute or a simplified implicit-role mapping; exact, lowercase), name?: regex source string matched against the element’s accessible name (aria-label > first aria-labelledby ref > text content; compiled with new RegExp, no flags), root_index?: limit to one React root (default: all), max_matches?: cap (default 20, max 500) }. Returns { extensionId, tabId, matches: { stableId, displayName, key?, role, name? }[], truncated, rootCount }. Feed any stableId into react_get_state. Tool-level error on an invalid name regex. Runs in page-world via the page-bridge — no CDP, coexists with the user’s DevTools. CALL host_status FIRST to see which extensions are connected.",
-    inputSchema: inputSchema$G,
+    inputSchema: inputSchema$I,
     handler: reactFindByRoleHandler,
 });
 
 const VUE_TREE_IPC_TIMEOUT_MS = 5000;
-const inputSchema$F = {
+const inputSchema$H = {
     extension_id: stringType().min(1).optional(),
     tab_id: numberType().int().optional(),
     root_index: numberType().int().nonnegative().optional(),
@@ -12273,12 +12722,12 @@ const vueTreeHandler = async (args, ctx) => {
 const vueTreeTool = Object.freeze({
     name: 'vue_tree',
     description: "Return the Vue 3 component tree of the active (or specified) tab as a structured VueTreeNode[]. Each node has { stableId, displayName, key?, hasProps, hasState, children } where stableId is a re-render-stable component identity (path + name + key/index). Args: { extension_id?, tab_id?, root_index?: pick one root (default: all), depth_limit?: max depth (default 8, cap 64), max_nodes?: total cap (default 200, cap 5000) }. Returns { extensionId, tabId, roots, truncated, rootCount }. truncated:true means the walk hit depth_limit or max_nodes; re-call with a tighter root_index or higher caps. Pass any node's stableId to vue_get_state for that component's props/setupState/data. Runs in page-world (MAIN world) via the page-bridge — no CDP, coexists with the user's DevTools. CALL host_status FIRST to see which extensions are connected.",
-    inputSchema: inputSchema$F,
+    inputSchema: inputSchema$H,
     handler: vueTreeHandler,
 });
 
 const VUE_GET_STATE_IPC_TIMEOUT_MS = 5000;
-const inputSchema$E = {
+const inputSchema$G = {
     extension_id: stringType().min(1).optional(),
     tab_id: numberType().int().optional(),
     stable_id: stringType().min(1),
@@ -12367,12 +12816,12 @@ const vueGetStateHandler = async (args, ctx) => {
 const vueGetStateTool = Object.freeze({
     name: 'vue_get_state',
     description: "Return the props, setup() bindings, and options-API data of a single Vue 3 component identified by stable_id (obtained from a prior vue_tree call). Args: { extension_id?, tab_id?, stable_id: required non-empty string, include_props?: bool=true, include_state?: bool=true }. Returns { extensionId, tabId, stableId, displayName, key?, props?, setupState?, data?, truncated? }. setupState holds <script setup>/setup() bindings (refs auto-unwrapped); data holds options-API reactive state. Empty surfaces are omitted. Tool-level error when stable_id no longer resolves — re-call vue_tree to refresh ids. Runs in page-world via the page-bridge — no CDP, coexists with the user's DevTools. CALL host_status FIRST to see connections.",
-    inputSchema: inputSchema$E,
+    inputSchema: inputSchema$G,
     handler: vueGetStateHandler,
 });
 
 const VUE_FIND_BY_TEXT_IPC_TIMEOUT_MS = 5000;
-const inputSchema$D = {
+const inputSchema$F = {
     extension_id: stringType().min(1).optional(),
     tab_id: numberType().int().optional(),
     pattern: stringType().min(1),
@@ -12474,12 +12923,12 @@ const vueFindByTextHandler = async (args, ctx) => {
 const vueFindByTextTool = Object.freeze({
     name: 'vue_find_by_text',
     description: "Find Vue 3 components whose rendered DOM text matches a regex. Args: { extension_id?, tab_id?, pattern: required regex source string (compiled with new RegExp — no flags, case-sensitive), exact?: bool=false (true = regex must match the FULL trimmed text of a rendered element; false = substring match), root_index?: limit to one Vue root (default: all), max_matches?: cap (default 20, max 500) }. Returns { extensionId, tabId, matches: { stableId, displayName, key?, matchedText }[], truncated, rootCount }. Matching elements are mapped to their owning component (one entry per component). Feed any stableId into vue_get_state for that component's props/setupState/data. Tool-level error on an invalid regex pattern. Runs in page-world via the page-bridge — no CDP, coexists with the user's DevTools. CALL host_status FIRST to see which extensions are connected.",
-    inputSchema: inputSchema$D,
+    inputSchema: inputSchema$F,
     handler: vueFindByTextHandler,
 });
 
 const VUE_FIND_BY_ROLE_IPC_TIMEOUT_MS = 5000;
-const inputSchema$C = {
+const inputSchema$E = {
     extension_id: stringType().min(1).optional(),
     tab_id: numberType().int().optional(),
     role: stringType().min(1),
@@ -12581,12 +13030,12 @@ const vueFindByRoleHandler = async (args, ctx) => {
 const vueFindByRoleTool = Object.freeze({
     name: 'vue_find_by_role',
     description: "Find Vue 3 components whose rendered DOM node has a given ARIA role, optionally narrowed by an accessible-name regex. Args: { extension_id?, tab_id?, role: required ARIA role string (e.g. 'button','link','heading','navigation','region','textbox','checkbox','img' — matched against an explicit role attribute or a simplified implicit-role mapping; exact, lowercase), name?: regex source string matched against the element's accessible name (aria-label > first aria-labelledby ref > text content; compiled with new RegExp, no flags), root_index?: limit to one Vue root (default: all), max_matches?: cap (default 20, max 500) }. Returns { extensionId, tabId, matches: { stableId, displayName, key?, role, name? }[], truncated, rootCount }. Matching elements are mapped to their owning component (one entry per component). Feed any stableId into vue_get_state. Tool-level error on an invalid name regex. Runs in page-world via the page-bridge — no CDP, coexists with the user's DevTools. CALL host_status FIRST to see which extensions are connected.",
-    inputSchema: inputSchema$C,
+    inputSchema: inputSchema$E,
     handler: vueFindByRoleHandler,
 });
 
 const SVELTE_COMPONENTS_IPC_TIMEOUT_MS = 5000;
-const inputSchema$B = {
+const inputSchema$D = {
     extension_id: stringType().min(1).optional(),
     tab_id: numberType().int().optional(),
 };
@@ -12664,12 +13113,12 @@ const svelteComponentsMcpHandler = async (args, ctx) => {
 const svelteComponentsTool = Object.freeze({
     name: 'svelte_components',
     description: "List the Svelte components rendered on the active (or specified) tab. Args: { extension_id?, tab_id? }. Returns { extensionId, tabId, present, dev, metaElementCount, components: { stableId, file, firstLoc?, elementCount }[] }. Svelte compiles components to closures with no instance tree, so discovery uses the dev-only __svelte_meta source tags: each component == one .svelte file (the file path is its stableId), and elementCount is how many rendered elements belong to it. dev:false means a production build (no __svelte_meta) → components is empty. There is NO svelte_get_state (Svelte exposes no readable instance/state). Use svelte_find_by_text / svelte_find_by_role to locate components by content. Runs in page-world via the page-bridge — no CDP. CALL host_status FIRST.",
-    inputSchema: inputSchema$B,
+    inputSchema: inputSchema$D,
     handler: svelteComponentsMcpHandler,
 });
 
 const SVELTE_FIND_BY_TEXT_IPC_TIMEOUT_MS = 5000;
-const inputSchema$A = {
+const inputSchema$C = {
     extension_id: stringType().min(1).optional(),
     tab_id: numberType().int().optional(),
     pattern: stringType().min(1),
@@ -12756,12 +13205,12 @@ const svelteFindByTextMcpHandler = async (args, ctx) => {
 const svelteFindByTextTool = Object.freeze({
     name: 'svelte_find_by_text',
     description: "Find Svelte components whose rendered DOM text matches a regex. Args: { extension_id?, tab_id?, pattern: regex source (new RegExp, no flags, case-sensitive), exact?: bool=false (full-text vs substring), max_matches?: cap (default 20, max 500) }. Returns { extensionId, tabId, matches: { stableId, file, matchedText }[], truncated }. Matches map to the owning component .svelte file (stableId === file), de-duped per file. DEV-mode only (relies on __svelte_meta); empty on production builds. No state read exists for Svelte. Runs in page-world via the page-bridge. CALL host_status FIRST.",
-    inputSchema: inputSchema$A,
+    inputSchema: inputSchema$C,
     handler: svelteFindByTextMcpHandler,
 });
 
 const SVELTE_FIND_BY_ROLE_IPC_TIMEOUT_MS = 5000;
-const inputSchema$z = {
+const inputSchema$B = {
     extension_id: stringType().min(1).optional(),
     tab_id: numberType().int().optional(),
     role: stringType().min(1),
@@ -12848,12 +13297,12 @@ const svelteFindByRoleMcpHandler = async (args, ctx) => {
 const svelteFindByRoleTool = Object.freeze({
     name: 'svelte_find_by_role',
     description: "Find Svelte components whose rendered DOM node has a given ARIA role, optionally narrowed by an accessible-name regex. Args: { extension_id?, tab_id?, role: ARIA role string (exact, lowercase; explicit role attr or simplified implicit mapping), name?: regex source for the accessible name (new RegExp, no flags), max_matches?: cap (default 20, max 500) }. Returns { extensionId, tabId, matches: { stableId, file, role, name? }[], truncated }. Matches map to the owning component .svelte file (stableId === file), de-duped per file. DEV-mode only (relies on __svelte_meta). No state read exists for Svelte. Runs in page-world via the page-bridge. CALL host_status FIRST.",
-    inputSchema: inputSchema$z,
+    inputSchema: inputSchema$B,
     handler: svelteFindByRoleMcpHandler,
 });
 
 const SOLID_DETECT_IPC_TIMEOUT_MS = 5000;
-const inputSchema$y = {
+const inputSchema$A = {
     extension_id: stringType().min(1).optional(),
     tab_id: numberType().int().optional(),
 };
@@ -12934,12 +13383,12 @@ const solidDetectMcpHandler = async (args, ctx) => {
 const solidDetectTool = Object.freeze({
     name: 'solid_detect',
     description: "Detect SolidJS on the active (or specified) tab. Args: { extension_id?, tab_id? }. Returns { extensionId, tabId, present, devtoolsHook, hydration, delegatedEventCount }. Solid has no virtual DOM and no persisted component tree, so unlike React/Vue there is NO solid_components or solid_get_state — detection is best-effort (the @solid-devtools hook window.__SOLID_DEVTOOLS__, the _$HY hydration global, and a heuristic count of elements carrying Solid's $$-delegated-event props). devtoolsHook:true means @solid-devtools is installed (deeper data may be reachable). Use solid_find_by_text / solid_find_by_role for DOM-level element matching. Runs in page-world via the page-bridge. CALL host_status FIRST.",
-    inputSchema: inputSchema$y,
+    inputSchema: inputSchema$A,
     handler: solidDetectMcpHandler,
 });
 
 const SOLID_FIND_BY_TEXT_IPC_TIMEOUT_MS = 5000;
-const inputSchema$x = {
+const inputSchema$z = {
     extension_id: stringType().min(1).optional(),
     tab_id: numberType().int().optional(),
     pattern: stringType().min(1),
@@ -13026,12 +13475,12 @@ const solidFindByTextMcpHandler = async (args, ctx) => {
 const solidFindByTextTool = Object.freeze({
     name: 'solid_find_by_text',
     description: "Find DOM ELEMENTS whose rendered text matches a regex on a Solid page. Args: { extension_id?, tab_id?, pattern: regex source (new RegExp, no flags, case-sensitive), exact?: bool=false, max_matches?: cap (default 20, max 500) }. Returns { extensionId, tabId, matches: { locator, tag, matchedText }[], truncated }. NOTE: Solid has no component identity, so matches are ELEMENTS (locator = best-effort CSS-ish selector), NOT components — this is the documented Solid degradation. Runs in page-world via the page-bridge. CALL host_status FIRST.",
-    inputSchema: inputSchema$x,
+    inputSchema: inputSchema$z,
     handler: solidFindByTextMcpHandler,
 });
 
 const SOLID_FIND_BY_ROLE_IPC_TIMEOUT_MS = 5000;
-const inputSchema$w = {
+const inputSchema$y = {
     extension_id: stringType().min(1).optional(),
     tab_id: numberType().int().optional(),
     role: stringType().min(1),
@@ -13118,12 +13567,12 @@ const solidFindByRoleMcpHandler = async (args, ctx) => {
 const solidFindByRoleTool = Object.freeze({
     name: 'solid_find_by_role',
     description: "Find DOM ELEMENTS with a given ARIA role on a Solid page, optionally narrowed by an accessible-name regex. Args: { extension_id?, tab_id?, role: ARIA role string (exact, lowercase), name?: regex source (new RegExp, no flags), max_matches?: cap (default 20, max 500) }. Returns { extensionId, tabId, matches: { locator, tag, role, name? }[], truncated }. NOTE: Solid has no component identity, so matches are ELEMENTS (locator = best-effort CSS-ish selector), NOT components — documented Solid degradation. Runs in page-world via the page-bridge. CALL host_status FIRST.",
-    inputSchema: inputSchema$w,
+    inputSchema: inputSchema$y,
     handler: solidFindByRoleMcpHandler,
 });
 
 const REDUX_GET_STATE_IPC_TIMEOUT_MS = 5000;
-const inputSchema$v = {
+const inputSchema$x = {
     extension_id: stringType().min(1).optional(),
     tab_id: numberType().int().optional(),
     path: stringType().min(1).optional(),
@@ -13205,12 +13654,12 @@ const reduxGetStateHandler = async (args, ctx) => {
 const reduxGetStateTool = Object.freeze({
     name: 'redux_get_state',
     description: "DEPRECATED — prefer store_get_state (unified, framework auto-detect). Return the current Redux store state from the active tab, optionally pruned to a dotted/bracket path. Args: { extension_id?, tab_id?, path?: 'counter.value' | 'todos[0].text' | \"users['by-id']\" }. Returns { extensionId, tabId, state, path?, truncated?, scopeUrl }. Runs in page-world via the page-bridge — no CDP, coexists with the user's DevTools. CALL host_status FIRST to see connections.",
-    inputSchema: inputSchema$v,
+    inputSchema: inputSchema$x,
     handler: reduxGetStateHandler,
 });
 
 const REDUX_SUBSCRIBE_IPC_TIMEOUT_MS = 5000;
-const inputSchema$u = {
+const inputSchema$w = {
     extension_id: stringType().min(1).optional(),
     tab_id: numberType().int().optional(),
     action: enumType(['start', 'stop']),
@@ -13294,11 +13743,11 @@ const reduxSubscribeHandler = async (args, ctx) => {
 const reduxSubscribeTool = Object.freeze({
     name: 'redux_subscribe',
     description: "DEPRECATED — prefer store_subscribe (unified, framework auto-detect). Start or stop a Redux store subscription on the active tab. While active, each store.subscribe callback whose path-narrowed snapshot differs from the prior snapshot emits a store_change event that flows through the standard capture pipeline; read accumulated events via redux_tail. Args: { extension_id?, tab_id?, action: 'start' | 'stop', path?: 'counter' | 'todos.items' }. Returns { extensionId, tabId, active, path?, scopeUrl }. Single subscription per page-world; calling action='start' again replaces any prior subscription. CALL host_status FIRST to see connections.",
-    inputSchema: inputSchema$u,
+    inputSchema: inputSchema$w,
     handler: reduxSubscribeHandler,
 });
 
-const inputSchema$t = {
+const inputSchema$v = {
     extension_id: stringType().min(1).optional(),
     filter: filterSchema,
 };
@@ -13354,12 +13803,12 @@ const reduxTailHandler = async (args, ctx) => {
 const reduxTailTool = Object.freeze({
     name: 'redux_tail',
     description: "DEPRECATED — prefer store_tail (unified, framework-tagged entries). Tail the host-side store_change ring buffer (populated while redux_subscribe is active) for a target extension. Returns { entries: StoreChangeEntry[]; cursor: Cursor|null; hasMore: bool }. Each StoreChangeEntry carries page-world fields (ts, frameUrl, frameKey, storeId, path?, diff{added, changed, removed}, snapshot, truncated?) plus host fields (receivedAt, sessionId, extensionId, sequenceNumber, cursor). FilterSpec (all optional): pattern={include?: regex sources[], exclude?: regex sources[]}; since/until=opaque cursor strings; limit=int 1..1000 (default 200). level is ignored (store_change has no console-level field). Call redux_subscribe(action='start') first to start producing events.",
-    inputSchema: inputSchema$t,
+    inputSchema: inputSchema$v,
     handler: reduxTailHandler,
 });
 
 const REDUX_DISPATCH_IPC_TIMEOUT_MS = 5000;
-const inputSchema$s = {
+const inputSchema$u = {
     extension_id: stringType().min(1).optional(),
     tab_id: numberType().int().optional(),
     action: objectType({
@@ -13445,7 +13894,7 @@ const reduxDispatchHandler = async (args, ctx) => {
 const reduxDispatchTool = Object.freeze({
     name: 'redux_dispatch',
     description: "DEPRECATED — prefer store_dispatch (unified, framework auto-detect). Dispatch an action into the active Redux store (the only WRITE surface in the store-introspection family). DISABLED BY DEFAULT — opt in via settings.set { key: 'capture.stores.allowDispatch', value: true }. Args: { extension_id?, tab_id?, action: { type: non-empty string; payload? } }. Returns { extensionId, tabId, dispatched: true, action, scopeUrl } on success. Tool-level errors (no store detected; user reducer threw) follow the same { error: { message } } convention as redux_get_state. CALL host_status FIRST to see connections.",
-    inputSchema: inputSchema$s,
+    inputSchema: inputSchema$u,
     handler: reduxDispatchHandler,
 });
 
@@ -13537,7 +13986,7 @@ const requestStoreTool = async (ctx, args) => {
     };
 };
 
-const inputSchema$r = {
+const inputSchema$t = {
     extension_id: stringType().min(1).optional(),
     tab_id: numberType().int().optional(),
     path: stringType().min(1).optional(),
@@ -13581,11 +14030,11 @@ const storeGetStateHandler = async (args, ctx) => {
 const storeGetStateTool = Object.freeze({
     name: 'store_get_state',
     description: "Return the current state of the active tab's JS store, optionally pruned to a dotted/bracket path. Auto-detects the store framework (Redux today; Zustand/Pinia/Jotai as adapters land), or pass framework to force one. Args: { extension_id?, tab_id?, path?: 'counter.value' | 'todos[0].text', framework?: 'redux' }. Returns { extensionId, tabId, framework, state, path?, truncated?, scopeUrl }. Runs in page-world via the page-bridge — no CDP, coexists with the user's DevTools. CALL host_status FIRST to see connections.",
-    inputSchema: inputSchema$r,
+    inputSchema: inputSchema$t,
     handler: storeGetStateHandler,
 });
 
-const inputSchema$q = {
+const inputSchema$s = {
     extension_id: stringType().min(1).optional(),
     tab_id: numberType().int().optional(),
     framework: stringType().min(1).optional(),
@@ -13634,11 +14083,11 @@ const storeSubscribeHandler = async (args, ctx) => {
 const storeSubscribeTool = Object.freeze({
     name: 'store_subscribe',
     description: "Start or stop a store subscription on the active tab. While active, each store change whose path-narrowed snapshot differs from the prior snapshot emits a store_change event (tagged with the detecting framework) that flows through the standard capture pipeline; read accumulated events via store_tail. Auto-detects the framework or pass framework to force one. Args: { extension_id?, tab_id?, framework?, action: 'start' | 'stop', path?: 'counter' | 'todos.items' }. Returns { extensionId, tabId, active, framework?, path?, scopeUrl }. Single subscription per page-world; calling action='start' again replaces any prior subscription. CALL host_status FIRST to see connections.",
-    inputSchema: inputSchema$q,
+    inputSchema: inputSchema$s,
     handler: storeSubscribeHandler,
 });
 
-const inputSchema$p = {
+const inputSchema$r = {
     extension_id: stringType().min(1).optional(),
     filter: filterSchema,
 };
@@ -13694,11 +14143,11 @@ const storeTailHandler = async (args, ctx) => {
 const storeTailTool = Object.freeze({
     name: 'store_tail',
     description: "Tail the host-side store_change ring buffer (populated while store_subscribe is active) for a target extension. Framework-agnostic: each entry's framework field names the store library that produced it. Returns { entries: StoreChangeEntry[]; cursor: Cursor|null; hasMore: bool }. Each StoreChangeEntry carries page-world fields (ts, frameUrl, frameKey, storeId, framework?, path?, diff{added, changed, removed}, snapshot, truncated?) plus host fields (receivedAt, sessionId, extensionId, sequenceNumber, cursor). FilterSpec (all optional): pattern={include?: regex sources[], exclude?: regex sources[]}; since/until=opaque cursor strings; limit=int 1..1000 (default 200). level is ignored (store_change has no console-level field). Call store_subscribe(action='start') first to start producing events.",
-    inputSchema: inputSchema$p,
+    inputSchema: inputSchema$r,
     handler: storeTailHandler,
 });
 
-const inputSchema$o = {
+const inputSchema$q = {
     extension_id: stringType().min(1).optional(),
     tab_id: numberType().int().optional(),
     framework: stringType().min(1).optional(),
@@ -13748,12 +14197,12 @@ const storeDispatchHandler = async (args, ctx) => {
 const storeDispatchTool = Object.freeze({
     name: 'store_dispatch',
     description: "Dispatch an action into the active tab's store (the only WRITE surface in the store-introspection family). DISABLED BY DEFAULT — opt in via settings.set { key: 'capture.stores.allowDispatch', value: true }. Auto-detects the framework or pass framework to force one. Args: { extension_id?, tab_id?, framework?, action: { type: non-empty string; payload? } }. Returns { extensionId, tabId, dispatched: true, framework, action, scopeUrl }. Note: stores without a Redux-style dispatch (e.g. some Zustand/Jotai setups) return a tool-level error from the page-world handler. CALL host_status FIRST to see connections.",
-    inputSchema: inputSchema$o,
+    inputSchema: inputSchema$q,
     handler: storeDispatchHandler,
 });
 
 const SOURCE_MAP_RESOLVE_IPC_TIMEOUT_MS = 8000;
-const inputSchema$n = {
+const inputSchema$p = {
     extension_id: stringType().min(1).optional(),
     tab_id: numberType().int().optional(),
     script_url: stringType().min(1),
@@ -13847,12 +14296,12 @@ const sourceMapResolveHandler = async (args, ctx) => {
 const sourceMapResolveTool = Object.freeze({
     name: 'source_map_resolve',
     description: "Resolve a single generated stack frame (script_url + line + column) to its original-source location using the script's source map. Args: { extension_id?, tab_id?, script_url: non-empty string, line: int >= 1, column: int >= 0 }. Returns { extensionId, tabId, original?: { source, line, column, name? }, scopeUrl }. original is undefined when no map is available or no mapping exists at the requested coordinates. Disabled via capture.sourceMap.enabled=false. M13 ships query-time resolution; M13.5 will add capture-time auto-annotation when needed.",
-    inputSchema: inputSchema$n,
+    inputSchema: inputSchema$p,
     handler: sourceMapResolveHandler,
 });
 
 const SESSION_RECORD_IPC_TIMEOUT_MS = 5000;
-const inputSchema$m = {
+const inputSchema$o = {
     extension_id: stringType().min(1).optional(),
     tab_id: numberType().int().optional(),
     action: enumType(['start', 'stop']),
@@ -13940,11 +14389,11 @@ const sessionRecordHandler = async (args, ctx) => {
 const sessionRecordTool = Object.freeze({
     name: 'session_record',
     description: "Start or stop a rrweb session recording on the active tab. Each recorded event flows through the capture pipeline as a 'replay' CaptureKind and accumulates in the host replay ring buffer (readable via session_replay). Args: { extension_id?, tab_id?, action: 'start' | 'stop', session_id?: stable id for grouping (auto-generated when missing), duration_cap_ms?: int > 0 (auto-stop deadline) }. Single recording per page-world; action='start' replaces any prior recording. CALL host_status FIRST to see connections.",
-    inputSchema: inputSchema$m,
+    inputSchema: inputSchema$o,
     handler: sessionRecordHandler,
 });
 
-const inputSchema$l = {
+const inputSchema$n = {
     extension_id: stringType().min(1).optional(),
     filter: filterSchema,
 };
@@ -14000,12 +14449,12 @@ const sessionReplayHandler = async (args, ctx) => {
 const sessionReplayTool = Object.freeze({
     name: 'session_replay',
     description: "Tail the host-side replay ring buffer (populated while session_record is active) for a target extension. Returns { entries: ReplayEntry[]; cursor; hasMore }. Each ReplayEntry carries page-world fields (ts, frameUrl, frameKey, sessionId, rrwebType, data, timestamp) plus host fields (receivedAt, sessionId, extensionId, sequenceNumber, cursor). FilterSpec: pattern (regex over JSON.stringify), since/until cursors, limit. level is ignored. Call session_record(action='start') first to start producing events.",
-    inputSchema: inputSchema$l,
+    inputSchema: inputSchema$n,
     handler: sessionReplayHandler,
 });
 
 const SW_STATUS_IPC_TIMEOUT_MS = 5000;
-const inputSchema$k = {
+const inputSchema$m = {
     extension_id: stringType().min(1).optional(),
     tab_id: numberType().int().optional(),
 };
@@ -14094,11 +14543,11 @@ const swStatusHandler = async (args, ctx) => {
 const swStatusTool = Object.freeze({
     name: 'sw_status',
     description: "Inspect the DEBUGGED PWA's service worker(s). Returns SwStatusSnapshot { supported, controller, registrations[], hasWaitingUpdate } read from the page's navigator.serviceWorker — the installing/waiting/active worker for each registration (with script URLs + lifecycle state), which worker controls the page, and whether an update is stuck WAITING (the #1 'why isn't my update showing' signal). Reads the app's real SW state in your actual browser profile — something CDP / chrome-devtools-mcp does not surface. Args: { extension_id?, tab_id? }. Runs in page-world via the page-bridge (no CDP). For the lifecycle event stream (updatefound/statechange/controllerchange) use sw_lifecycle_tail. CALL host_status FIRST to see connected extensions.",
-    inputSchema: inputSchema$k,
+    inputSchema: inputSchema$m,
     handler: swStatusHandler,
 });
 
-const inputSchema$j = {
+const inputSchema$l = {
     extension_id: stringType().min(1).optional(),
     filter: filterSchema,
 };
@@ -14154,12 +14603,12 @@ const swLifecycleTailHandler = async (args, ctx) => {
 const swLifecycleTailTool = Object.freeze({
     name: 'sw_lifecycle_tail',
     description: "Tail the DEBUGGED PWA's service-worker lifecycle event stream (kind 'sw_state') with cursor pagination + FilterSpec. Returns { entries: SwStateEntry[]; cursor: Cursor|null; hasMore: bool }. Each SwStateEntry: { subkind, scope?, scriptURL?, state?, slot? } + host fields (receivedAt, sessionId, extensionId, sequenceNumber, cursor). subkind: 'updatefound' = a new worker started installing; 'statechange' = a worker advanced lifecycle state (installing→installed→activating→activated→redundant); 'controllerchange' = the page's controlling worker changed. This is the EVENT STREAM (transitions over time) — for the point-in-time snapshot (waiting/active/controller, hasWaitingUpdate) use sw_status. Captured in page-world against your real profile; CDP/chrome-devtools-mcp does not surface this. Events only fire on transitions, so a stable app may return none. With no extension_id, targets the single connected NMH. CALL host_status FIRST.",
-    inputSchema: inputSchema$j,
+    inputSchema: inputSchema$l,
     handler: swLifecycleTailHandler,
 });
 
 const CACHE_LIST_IPC_TIMEOUT_MS = 5000;
-const inputSchema$i = {
+const inputSchema$k = {
     extension_id: stringType().min(1).optional(),
     tab_id: numberType().int().optional(),
 };
@@ -14227,12 +14676,12 @@ const cacheListHandler = async (args, ctx) => {
 const cacheListTool = Object.freeze({
     name: 'cache_list',
     description: "List the debugged PWA's CacheStorage caches. Returns CacheListResult { supported, caches: [{ name, entryCount }] } read from the page's caches.* API. Use to see what the service worker has cached, then cache_inspect(cache_name) for per-entry detail (age/size/type) or cache_match(url) to find which cache serves a URL — the core of diagnosing stale-cache bugs. Reads your real profile's caches; CDP/chrome-devtools-mcp does not surface this. Args: { extension_id?, tab_id? }. Runs in page-world via the page-bridge. CALL host_status FIRST.",
-    inputSchema: inputSchema$i,
+    inputSchema: inputSchema$k,
     handler: cacheListHandler,
 });
 
 const CACHE_INSPECT_IPC_TIMEOUT_MS = 8000;
-const inputSchema$h = {
+const inputSchema$j = {
     extension_id: stringType().min(1).optional(),
     tab_id: numberType().int().optional(),
     cache_name: stringType().min(1),
@@ -14313,12 +14762,12 @@ const cacheInspectHandler = async (args, ctx) => {
 const cacheInspectTool = Object.freeze({
     name: 'cache_inspect',
     description: "Inspect one CacheStorage cache's entries. Returns CacheInspectResult { supported, found, name, entries: [{ url, method, status, contentType, contentLength, dateHeader, ageSeconds, cacheControl }], entryCount, truncated }. ageSeconds (now − the response's Date header) is the staleness signal — old app-shell HTML or API responses are the usual 'why won't my update show' / 'why is my data stale' cause. Get the cache name from cache_list first. Bodies are NOT read (size is from content-length). Args: { extension_id?, tab_id?, cache_name (required), limit?: default 200, max 1000 }. Page-world read; CDP cannot do this. CALL host_status FIRST.",
-    inputSchema: inputSchema$h,
+    inputSchema: inputSchema$j,
     handler: cacheInspectHandler,
 });
 
 const CACHE_MATCH_IPC_TIMEOUT_MS = 5000;
-const inputSchema$g = {
+const inputSchema$i = {
     extension_id: stringType().min(1).optional(),
     tab_id: numberType().int().optional(),
     url: stringType().min(1),
@@ -14389,12 +14838,12 @@ const cacheMatchHandler = async (args, ctx) => {
 const cacheMatchTool = Object.freeze({
     name: 'cache_match',
     description: "Find which CacheStorage cache would serve a URL. Returns CacheMatchResult { supported, url, matched, cacheName, entry } — iterates the caches in order and reports the first hit plus the matched entry (status, content-type, ageSeconds, cache-control). Answers 'is /app.js cached, by which cache, and how old is it'. CAVEAT: a hit means a cached copy EXISTS; the SW's fetch handler decides whether it's actually served (cache-first / network-first / SWR) and that strategy is not observable from here — reported as a heuristic, not a guarantee. Args: { extension_id?, tab_id?, url (required) }. Page-world read. CALL host_status FIRST.",
-    inputSchema: inputSchema$g,
+    inputSchema: inputSchema$i,
     handler: cacheMatchHandler,
 });
 
 const PWA_STATUS_IPC_TIMEOUT_MS = 5000;
-const inputSchema$f = {
+const inputSchema$h = {
     extension_id: stringType().min(1).optional(),
     tab_id: numberType().int().optional(),
 };
@@ -14468,12 +14917,12 @@ const pwaStatusHandler = async (args, ctx) => {
 const pwaStatusTool = Object.freeze({
     name: 'pwa_status',
     description: "Snapshot the debugged PWA's runtime status + capability matrix. Returns PwaStatusSnapshot { displayMode, standalone (installed?), controlledBySW + controllerScriptURL, permissions: { notifications, push, periodicBackgroundSync }, capabilities: { serviceWorker, pushManager, backgroundSync, periodicBackgroundSync, badging, fileSystemAccess, windowControlsOverlay, webShare, notifications } }. capabilities = live feature-detection in THIS browser (answers 'why does push work on Android but not here'); permissions = current Permissions-API grants. One cheap call assembles what DevTools makes you gather piecemeal. Reads your real profile. Args: { extension_id?, tab_id? }. Page-world read. CALL host_status FIRST.",
-    inputSchema: inputSchema$f,
+    inputSchema: inputSchema$h,
     handler: pwaStatusHandler,
 });
 
 const PWA_INSTALLABILITY_IPC_TIMEOUT_MS = 8000;
-const inputSchema$e = {
+const inputSchema$g = {
     extension_id: stringType().min(1).optional(),
     tab_id: numberType().int().optional(),
 };
@@ -14550,7 +14999,7 @@ const pwaInstallabilityHandler = async (args, ctx) => {
 const pwaInstallabilityTool = Object.freeze({
     name: 'pwa_installability',
     description: "Diagnose whether the debugged PWA is installable, with actionable gaps instead of 'manifest invalid'. Fetches + parses the web app manifest and checks: manifest present/valid, name/short_name, start_url, app display mode, icons (192 AND 512 AND a maskable purpose), secure context (HTTPS/localhost), and a registered service worker. Returns InstallabilityResult { installable, manifestUrl, manifestFound, secureContext, hasServiceWorker, manifest, gaps: [{ code, severity('error' blocks / 'warning' recommended), message, fix }] }. Each gap names exactly what's wrong and how to fix it. Reads your real page. Args: { extension_id?, tab_id? }. Page-world read. CALL host_status FIRST.",
-    inputSchema: inputSchema$e,
+    inputSchema: inputSchema$g,
     handler: pwaInstallabilityHandler,
 });
 
@@ -14697,7 +15146,7 @@ const analyzeUpdateSkew = (sw, cacheEntries, failures, options = {}) => {
 };
 
 const UPDATE_ANALYZE_IPC_TIMEOUT_MS = 8000;
-const inputSchema$d = {
+const inputSchema$f = {
     extension_id: stringType().min(1).optional(),
     tab_id: numberType().int().optional(),
     per_cache_limit: numberType().int().positive().max(1000).optional(),
@@ -14810,12 +15259,12 @@ const pwaUpdateAnalyzeHandler = async (args, ctx) => {
 const pwaUpdateAnalyzeTool = Object.freeze({
     name: 'pwa_update_analyze',
     description: "Diagnose service-worker update propagation + version skew for the debugged PWA. Composes sw_status (waiting worker + controller), CacheStorage entry ages (cached HTML vs JS), and recent network 404s into UpdateAnalysisResult { supported, hasWaitingUpdate, controller, findings: [{ code, severity, message }], cachedHtml, cachedJs, chunk404s, summary }. Detects: waiting_update_active_client (an installed SW is waiting while this client stays on the old worker — 'my update won't show'), html_older_js (stale cached HTML referencing chunk hashes the newer JS dropped), and chunk_404 (live chunk misses corroborating the skew). Use for 'why are some users on old code' / 'why are chunks 404ing after deploy'. Analysis over existing reads; no new capture. Args: { extension_id?, tab_id?, per_cache_limit?: default 100, skew_threshold_seconds?: default 3600 }. CALL host_status FIRST.",
-    inputSchema: inputSchema$d,
+    inputSchema: inputSchema$f,
     handler: pwaUpdateAnalyzeHandler,
 });
 
 const SNAPSHOT_IPC_TIMEOUT_MS = 10000;
-const inputSchema$c = {
+const inputSchema$e = {
     extension_id: stringType().min(1).optional(),
     tab_id: numberType().int().optional(),
 };
@@ -14894,12 +15343,12 @@ const pwaSnapshotHandler = async (args, ctx) => {
 const pwaSnapshotTool = Object.freeze({
     name: 'pwa_snapshot',
     description: "Capture ONE capped runtime-state blob of the debugged PWA for deterministic bug-repro context. Returns RuntimeSnapshot { url, title, capturedAt, sw (service-worker status), store (auto-detected Redux/Pinia/Jotai/Zustand state, value-capped, or null), webStorage: { local, session }, idb (IndexedDB db/store schema — not records), cacheNames (CacheStorage names + counts) }. Composes the existing sw_status / store_get_state / storage_get / idb_list / cache_list reads into one moment-in-time record you can reason over or hand off to reproduce a bug. Read-only; no new capture surface. For deeper detail use idb_query / cache_inspect / store_get_state. Args: { extension_id?, tab_id? }. Page-world read. CALL host_status FIRST.",
-    inputSchema: inputSchema$c,
+    inputSchema: inputSchema$e,
     handler: pwaSnapshotHandler,
 });
 
 const STORAGE_GET_IPC_TIMEOUT_MS = 5000;
-const inputSchema$b = {
+const inputSchema$d = {
     extension_id: stringType().min(1).optional(),
     tab_id: numberType().int().optional(),
     area: enumType(['local', 'session']).optional(),
@@ -14982,12 +15431,12 @@ const storageGetHandler = async (args, ctx) => {
 const storageGetTool = Object.freeze({
     name: 'storage_get',
     description: "Snapshot the debugged PWA's web storage. Returns StorageGetResult { supported, area, entries: [{ key, value, truncated? }], entryCount, truncated } read from the page's localStorage or sessionStorage. Use to inspect auth tokens, feature flags, cached app state, and 'why is the app in this state' bugs that live in storage. Reads your REAL profile's storage; CDP/chrome-devtools-mcp does not surface this. Values over 8KB are truncated. For structured/large data the app keeps in IndexedDB, use idb_list + idb_query instead. Args: { extension_id?, tab_id?, area?: 'local' (default) | 'session', limit?: default 500, max 2000 }. Page-world read. CALL host_status FIRST.",
-    inputSchema: inputSchema$b,
+    inputSchema: inputSchema$d,
     handler: storageGetHandler,
 });
 
 const IDB_LIST_IPC_TIMEOUT_MS = 8000;
-const inputSchema$a = {
+const inputSchema$c = {
     extension_id: stringType().min(1).optional(),
     tab_id: numberType().int().optional(),
 };
@@ -15055,12 +15504,12 @@ const idbListHandler = async (args, ctx) => {
 const idbListTool = Object.freeze({
     name: 'idb_list',
     description: "List the debugged PWA's IndexedDB databases and their schema. Returns IdbListResult { supported, databases: [{ name, version, stores: [{ name, keyPath, autoIncrement, indexes: [{ name, keyPath, unique, multiEntry }] }], error? }] } read from the page's indexedDB API. Use to discover where the app keeps structured/offline data, then idb_query(db, store) to read records — the recurring 'inspect IndexedDB live' need that CDP/chrome-devtools-mcp does not surface for your real profile. Read-only: opening a database never creates one. Args: { extension_id?, tab_id? }. Page-world read. CALL host_status FIRST.",
-    inputSchema: inputSchema$a,
+    inputSchema: inputSchema$c,
     handler: idbListHandler,
 });
 
 const IDB_QUERY_IPC_TIMEOUT_MS = 8000;
-const inputSchema$9 = {
+const inputSchema$b = {
     extension_id: stringType().min(1).optional(),
     tab_id: numberType().int().optional(),
     db: stringType().min(1),
@@ -15145,7 +15594,7 @@ const idbQueryHandler = async (args, ctx) => {
 const idbQueryTool = Object.freeze({
     name: 'idb_query',
     description: "Read a capped slice of records from one IndexedDB object store. Returns IdbQueryResult { supported, found, db, store, records: [{ key, value, truncated? }], returned, truncated } read read-only from the page's indexedDB. Get the db + store names from idb_list first. Use to inspect the app's offline/cached structured data — the 'what's actually in IndexedDB' need CDP/chrome-devtools-mcp does not surface for your real profile. Read-only (no writes); values over 16KB are truncated. Args: { extension_id?, tab_id?, db (required), store (required), limit?: default 100, max 1000 }. Page-world read. CALL host_status FIRST.",
-    inputSchema: inputSchema$9,
+    inputSchema: inputSchema$b,
     handler: idbQueryHandler,
 });
 
@@ -15187,7 +15636,7 @@ const wireEntry = (key) => {
         ...(e.enumValues ? { enumValues: e.enumValues } : {}),
     };
 };
-const inputSchema$8 = {
+const inputSchema$a = {
     key: stringType().optional(),
 };
 const settingsGetHandler = async (args, ctx) => {
@@ -15213,7 +15662,7 @@ const settingsGetHandler = async (args, ctx) => {
 const settingsGetTool = Object.freeze({
     name: 'settings_get',
     description: 'Reads host settings. Omit key to receive every value. Provide key to receive { value, entry } where entry is the wire-safe schema metadata (type, default, scope, description, enumValues). Unknown keys return an error referencing settings_list_schema.',
-    inputSchema: inputSchema$8,
+    inputSchema: inputSchema$a,
     handler: settingsGetHandler,
 });
 
@@ -15225,7 +15674,7 @@ const LIST_SCHEMA_HINT = 'Call settings_list_schema to see the expected type tag
 // the string "true" and the per-key validator rejected it ("expected boolean").
 // An explicit union gives the schema concrete branches so clients send the right
 // JSON type; the precise per-key check still happens in settingsStore.setSetting.
-const inputSchema$7 = {
+const inputSchema$9 = {
     key: stringType(),
     value: unionType([
         booleanType(),
@@ -15258,7 +15707,7 @@ const settingsSetHandler = async (args, ctx) => {
 const settingsSetTool = Object.freeze({
     name: 'settings_set',
     description: 'Writes a single host setting. Validates the value against the per-key schema validator (rejects with a schema-contextualized error). On accept: atomic-persists to ~/.config/pwa-debug/settings.json and notifies in-process subscribers. Unknown keys and invalid values are rejected with a next_step pointing at settings_list_schema.',
-    inputSchema: inputSchema$7,
+    inputSchema: inputSchema$9,
     handler: settingsSetHandler,
 });
 
@@ -16102,6 +16551,45 @@ const launchSandbox = async (input, deps) => {
         : spawned);
 };
 
+const findSandboxLaunchConflict = (input) => {
+    const onPort = input.live.find((r) => r.port === input.port);
+    if (onPort !== undefined) {
+        // Same profile already up on this port: the idempotent attach is fine.
+        if (input.userDataDir !== null && onPort.userDataDir === input.userDataDir) {
+            return null;
+        }
+        return Object.freeze({ kind: 'port-taken', port: input.port, heldBy: onPort });
+    }
+    if (input.userDataDir === null)
+        return null;
+    const elsewhere = input.live.find((r) => r.port !== input.port && r.userDataDir === input.userDataDir);
+    return elsewhere === undefined
+        ? null
+        : Object.freeze({
+            kind: 'profile-open',
+            userDataDir: input.userDataDir,
+            openOn: elsewhere,
+        });
+};
+/** The tool-facing explanation and fix for a conflict. */
+const describeLaunchConflict = (c) => {
+    if (c.kind === 'port-taken') {
+        const who = c.heldBy.userDataDir ?? `${c.heldBy.browser} (${c.heldBy.profileType})`;
+        return Object.freeze({
+            message: `Port ${c.port} is already used by another managed browser: ${c.heldBy.browser} ${c.heldBy.profileType} at ${who}.`,
+            nextSteps: Object.freeze([
+                `Pass a different port (each concurrent browser needs its own), or close that browser first with pdl_close_browser({ port: ${c.port} }). pdl_browser_status lists the ports in use.`,
+            ]),
+        });
+    }
+    return Object.freeze({
+        message: `Profile ${c.userDataDir} is already open in ${c.openOn.browser} on port ${c.openOn.port}. A profile can only be open in one browser at a time.`,
+        nextSteps: Object.freeze([
+            `Use the running one (port ${c.openOn.port}, ${c.openOn.browserUrl ?? 'its debug URL'}), launch it again with port ${c.openOn.port}, or pick a different profileName for a separate session.`,
+        ]),
+    });
+};
+
 const BROWSERS$1 = [
     'chrome',
     'chromium',
@@ -16112,13 +16600,16 @@ const BROWSERS$1 = [
 ];
 const MODES = ['existing', 'sandbox-persistent', 'sandbox-temp'];
 const PACKAGINGS = ['native', 'snap', 'flatpak'];
-const inputSchema$6 = {
+const inputSchema$8 = {
     browser: enumType(BROWSERS$1).optional(),
     port: numberType().int().min(1).max(65535).optional(),
     mode: enumType(MODES).optional(),
     packaging: enumType(PACKAGINGS).optional(),
     isolateExtensions: booleanType().optional(),
     extraArgs: arrayType(stringType()).optional(),
+    profileName: stringType()
+        .refine(isValidProfileName, 'profileName must be 1-32 chars of A-Z a-z 0-9 _ -')
+        .optional(),
 };
 const isSandboxMode = (mode) => mode === 'sandbox-persistent' || mode === 'sandbox-temp';
 /**
@@ -16163,6 +16654,10 @@ const resolveTarget = (discovery, requested, packaging) => {
         : [];
     return { target, alternatives };
 };
+const conflictResponse = (c) => {
+    const { message, nextSteps } = describeLaunchConflict(c);
+    return errorResponse$1(message, [...nextSteps]);
+};
 const cdpHint = (browserUrl) => `Register chrome-devtools-mcp against it: \`claude mcp add chrome-devtools --scope user -- npx -y chrome-devtools-mcp@latest --browserUrl ${browserUrl}\`.`;
 const nextStepsFor = (result) => {
     const sandbox = result.profileType !== 'existing';
@@ -16186,7 +16681,7 @@ const nextStepsFor = (result) => {
         ];
         if (sandbox) {
             const lifetime = result.profileType === 'sandbox-temp'
-                ? ' This temp profile is removed on host shutdown.'
+                ? ' This temp profile outlives host restarts while the browser runs; once the browser has exited it is deleted at the next host start or shutdown (pdl_close_browser session:"discard" deletes it at once).'
                 : ' This profile persists across host restarts.';
             // When the launch degraded (manual-guided: branded Chrome >=142 couldn't
             // preload the extension), don't claim it's preloaded — the detailed manual
@@ -16231,13 +16726,14 @@ const manualLoadUnpackGuidance = (browser, extensionPath) => `${browser} is bran
 /** Tell the AI/user the chosen browser is also installed under other packagings,
  *  so they can re-target — e.g. snap was launched but flatpak is available too. */
 const packagingChoiceHint = (target, alternatives) => `${target.browser} is also installed as: ${alternatives.join(', ')}. Launched the '${target.packaging}' packaging (default preference native > snap > flatpak). To target a different one, re-run pdl_launch_browser with packaging='${alternatives[0]}'.`;
-/**
- * okResponse + selection-aware next_steps: a flatpak onboarding step when the
- * target is a flatpak app, and a packaging-choice step when the chosen browser
- * is also installed under other packagings (and none was explicitly requested).
- */
-const launchOk = (result, target, alternatives, packagingRequested, manualGuided) => {
+/** next_steps line for a named profile: how to target it by name. */
+const personaGuidance = (p) => p.connectionId !== null
+    ? `Persona '${p.name}' is connection ${p.connectionId}. Target it on any pwa-debug tool with extension_id: '${p.name}' (the connection id works too).`
+    : `Persona '${p.name}' launched, but its extension connection was not identified yet (the extension may still be starting). extension_id: '${p.name}' resolves once it connects; host_status lists the connection meanwhile.`;
+const launchOk = (result, target, alternatives, packagingRequested, manualGuided, persona) => {
     const steps = nextStepsFor(result);
+    if (persona)
+        steps.push(personaGuidance(persona));
     // Manual provisioning takes priority in the guidance order — it's the reason
     // pwa-debug won't connect yet, so the AI should relay it first.
     if (manualGuided) {
@@ -16249,7 +16745,7 @@ const launchOk = (result, target, alternatives, packagingRequested, manualGuided
     if (!packagingRequested && alternatives.length > 0) {
         steps.push(packagingChoiceHint(target, alternatives));
     }
-    return okResponse(result, steps);
+    return okResponse(persona ? { ...result, persona } : result, steps);
 };
 /**
  * Pure-at-edges orchestration core: resolve the target browser (requested or
@@ -16283,10 +16779,27 @@ const launchBrowserCore = async (args, platform, env, deps) => {
             'Install a supported browser, or pass an explicit `browser` (and optional `packaging`: native|snap|flatpak) from the detected list.',
         ]);
     }
+    if (args.profileName !== undefined && mode !== 'sandbox-persistent') {
+        return errorResponse$1(`profileName applies to mode 'sandbox-persistent' only (got mode '${mode}').`, [
+            "Re-run with mode: 'sandbox-persistent' and the profileName, e.g. { browser: 'brave', mode: 'sandbox-persistent', profileName: 'alice', port: 9223 }. sandbox-temp profiles are always fresh and unnamed.",
+        ]);
+    }
     if (isSandboxMode(mode)) {
-        const userDataDir = deps.resolveSandboxProfileDir(target.browser, mode, target.packaging, env);
+        const live = (await deps.liveLaunches?.()) ?? [];
+        // A temp dir is created by resolving it, so check the port first.
+        if (mode === 'sandbox-temp') {
+            const portConflict = findSandboxLaunchConflict({ port, userDataDir: null, live });
+            if (portConflict)
+                return conflictResponse(portConflict);
+        }
+        const userDataDir = deps.resolveSandboxProfileDir(target.browser, mode, target.packaging, env, args.profileName);
         if (!userDataDir) {
             return errorResponse$1(`Could not resolve a ${mode} profile dir for ${target.browser} on ${platform}.`, ['Linux is first-class; macOS/Windows sandbox profiles are deferred.']);
+        }
+        if (mode === 'sandbox-persistent') {
+            const conflict = findSandboxLaunchConflict({ port, userDataDir, live });
+            if (conflict)
+                return conflictResponse(conflict);
         }
         const extensionPath = deps.resolveExtensionPath(env);
         if (!extensionPath) {
@@ -16317,8 +16830,23 @@ const launchBrowserCore = async (args, platform, env, deps) => {
             ...(target.appId !== undefined ? { appId: target.appId } : {}),
             ...(snapPkg ? { snapPackage: snapPkg } : {}),
         });
-        deps.recordLaunch(result, port);
-        return launchOk(result, target, alternatives, args.packaging !== undefined, loadStrategy === 'manual-guided' ? { extensionPath } : undefined);
+        // Named profile: learn which extension connection is this browser so
+        // tools can take extension_id: '<profileName>'. Skipped for manual-guided
+        // launches (the extension is not loaded yet).
+        const connectionId = args.profileName !== undefined &&
+            loadStrategy !== 'manual-guided' &&
+            deps.identifyConnection
+            ? await deps.identifyConnection(port)
+            : null;
+        deps.recordLaunch(result, port, args.profileName !== undefined
+            ? {
+                profileName: args.profileName,
+                ...(connectionId !== null ? { connectionId } : {}),
+            }
+            : undefined);
+        return launchOk(result, target, alternatives, args.packaging !== undefined, loadStrategy === 'manual-guided' ? { extensionPath } : undefined, args.profileName !== undefined
+            ? { name: args.profileName, connectionId }
+            : undefined);
     }
     // mode === 'existing'
     const userDataDir = deps.resolveUserDataDir(target.browser, platform, env, target.execPath);
@@ -16352,7 +16880,14 @@ const launchBrowserHandler = async (args, ctx) => launchBrowserCore(args, proces
     resolveExtensionPath,
     readVersion: readTargetBrowserVersion,
     launchSandbox: (input) => launchSandbox(input, defaultSandboxDeps()),
-    recordLaunch: (result, port) => getLaunchRegistry().record({
+    liveLaunches: async () => {
+        const probe = defaultLaunchDeps().probeDebugPort;
+        const records = getLaunchRegistry().list();
+        const alive = await Promise.all(records.map((r) => probe(r.port)));
+        return records.filter((_, i) => alive[i]);
+    },
+    identifyConnection: identifyConnectionImpl,
+    recordLaunch: (result, port, persona) => getLaunchRegistry().record({
         browser: result.browser,
         profileType: result.profileType,
         port,
@@ -16361,16 +16896,20 @@ const launchBrowserHandler = async (args, ctx) => launchBrowserCore(args, proces
         ...(result.userDataDir !== undefined
             ? { userDataDir: result.userDataDir }
             : {}),
+        ...(persona !== undefined ? { profileName: persona.profileName } : {}),
+        ...(persona?.connectionId !== undefined
+            ? { connectionId: persona.connectionId }
+            : {}),
     }),
 });
 const launchBrowserTool = Object.freeze({
     name: 'pdl_launch_browser',
-    description: "Launch or attach to a Chromium-family browser with a live remote-debugging port, for use alongside chrome-devtools-mcp. Modes: mode='existing' (default) targets the user's normal profile and degrades gracefully — (a) port already live → attach; (b) running without a debug port → opens a NEW WINDOW in the existing session (never kills it), attached:false + degradation message; (c) not running → spawns fresh with --remote-debugging-port + --user-data-dir=<your profile>. mode='sandbox-persistent' spawns a dedicated, persistent dev profile at ~/.pwa-debug/profiles/<browser>/ beside your normal browser, with the pwa-debug extension PRELOADED (no reload needed); mode='sandbox-temp' is the same but in a throwaway mkdtemp profile cleaned up on host shutdown. Sandbox modes always work standalone (separate profile → no lock collision) and both pwa-debug + CDP tools are available. Args: browser? (chrome|chromium|edge|brave|vivaldi|opera; defaults to system-default), port? (default 9222), mode?, packaging? (native|snap|flatpak). When the same browser is installed under multiple packagings (e.g. snap AND flatpak chromium), pass packaging to pick one; without it the default preference is native > snap > flatpak and next_steps lists the alternatives so you can re-target. isolateExtensions? (sandbox modes only, default true): true pins the dedicated profile to ONLY the pwa-debug extension (clean room — every other extension is disabled); pass false to let other extensions coexist (pwa-debug still preloads, while extensions already in the persistent profile or Load-unpacked/installed after launch stay enabled) — use this to debug a PWA alongside other extensions or to test your own extension with pwa-debug. existing mode already keeps all your normal-profile extensions. extraArgs? (string[]): extra Chromium startup flags appended after pwa-debug's managed flags — e.g. extraArgs=['--enable-speech-dispatcher'] to enable system TTS/speech-dispatcher, or any other --flag the browser needs at startup. Applied only on a COLD spawn (mode='existing' when the browser isn't already running, or either sandbox mode); they have no effect when attaching to an already-live port or opening a new window in a running session, since startup flags are read once at process start — fully quit the browser (or use a sandbox mode) for them to take effect. Linux is first-class; macOS/Windows deferred. Follow next_steps[] — it carries the chrome-devtools-mcp registration snippet, the profile location, the flatpak onboarding steps, or the degradation guidance.",
-    inputSchema: inputSchema$6,
+    description: "Launch or attach to a Chromium-family browser with a live remote-debugging port, for use alongside chrome-devtools-mcp. Modes: mode='existing' (default) targets the user's normal profile and degrades gracefully — (a) port already live → attach; (b) running without a debug port → opens a NEW WINDOW in the existing session (never kills it), attached:false + degradation message; (c) not running → spawns fresh with --remote-debugging-port + --user-data-dir=<your profile>. mode='sandbox-persistent' spawns a dedicated, persistent dev profile at ~/.pwa-debug/profiles/<browser>/ beside your normal browser, with the pwa-debug extension PRELOADED (no reload needed); profileName? (sandbox-persistent only, 1-32 chars [A-Za-z0-9_-]) selects a NAMED persistent profile at ~/.pwa-debug/profiles/named/<browser>/<name>/ instead — one per persona, so several sessions of the SAME browser can run at once (e.g. alice on port 9223, bob on 9224), each with its own logins/storage/SW and its own extension connection (target it by name: extension_id: '<profileName>' on any pwa-debug tool; host_status shows each connection's persona). Each concurrent browser needs its own port: a port held by another managed browser, or a profile already open on another port, is refused with the fix. mode='sandbox-temp' is the same but in a throwaway mkdtemp profile, deleted once its browser has exited (it survives host restarts while the browser runs). Sandbox modes always work standalone (separate profile → no lock collision) and both pwa-debug + CDP tools are available. Args: browser? (chrome|chromium|edge|brave|vivaldi|opera; defaults to system-default), port? (default 9222), mode?, packaging? (native|snap|flatpak). When the same browser is installed under multiple packagings (e.g. snap AND flatpak chromium), pass packaging to pick one; without it the default preference is native > snap > flatpak and next_steps lists the alternatives so you can re-target. isolateExtensions? (sandbox modes only, default true): true pins the dedicated profile to ONLY the pwa-debug extension (clean room — every other extension is disabled); pass false to let other extensions coexist (pwa-debug still preloads, while extensions already in the persistent profile or Load-unpacked/installed after launch stay enabled) — use this to debug a PWA alongside other extensions or to test your own extension with pwa-debug. existing mode already keeps all your normal-profile extensions. extraArgs? (string[]): extra Chromium startup flags appended after pwa-debug's managed flags — e.g. extraArgs=['--enable-speech-dispatcher'] to enable system TTS/speech-dispatcher, or any other --flag the browser needs at startup. Applied only on a COLD spawn (mode='existing' when the browser isn't already running, or either sandbox mode); they have no effect when attaching to an already-live port or opening a new window in a running session, since startup flags are read once at process start — fully quit the browser (or use a sandbox mode) for them to take effect. Linux is first-class; macOS/Windows deferred. Follow next_steps[] — it carries the chrome-devtools-mcp registration snippet, the profile location, the flatpak onboarding steps, or the degradation guidance.",
+    inputSchema: inputSchema$8,
     handler: launchBrowserHandler,
 });
 
-const inputSchema$5 = {};
+const inputSchema$7 = {};
 const browserStatusCore = async (deps) => {
     const launches = deps.listLaunches();
     // Re-probe each distinct launch port once for current liveness.
@@ -16381,7 +16920,17 @@ const browserStatusCore = async (deps) => {
     }));
     const managedLaunches = launches.map((l) => Object.freeze({ ...l, debugPortLive: liveness.get(l.port) ?? false }));
     const now = deps.now();
-    const activeExtensions = deps.listConnections().map((c) => Object.freeze({ ...c, heartbeatAgeMs: now - c.lastSeenAt }));
+    const personaOf = new Map(launches.flatMap((l) => l.profileName !== undefined && l.connectionId !== undefined
+        ? [[l.connectionId, l.profileName]]
+        : []));
+    const activeExtensions = deps.listConnections().map((c) => {
+        const persona = personaOf.get(c.extensionId);
+        return Object.freeze({
+            ...c,
+            ...(persona !== undefined ? { persona } : {}),
+            heartbeatAgeMs: now - c.lastSeenAt,
+        });
+    });
     const next_steps = [];
     if (managedLaunches.length === 0) {
         next_steps.push('No browsers launched this host session. Use pdl_launch_browser to start one.');
@@ -16418,7 +16967,7 @@ const browserStatusHandler = async (_args, ctx) => {
 const browserStatusTool = Object.freeze({
     name: 'pdl_browser_status',
     description: 'Live state of the browsers pdl_launch_browser has started or attached to: each managed launch (browser, profile mode, port, pid, browserUrl) with a fresh debug-port liveness re-probe, plus the pwa-debug extension connections (extensionId + lastSeenAt heartbeat age). Cheap, no side effects. Use it to confirm a launch is still alive, find the browserUrl to hand to chrome-devtools-mcp, or see whether the extension SW is connected. Launch records persist across host restarts (launches.json); the liveness re-probe distinguishes still-running browsers from ones that have since closed. Follow next_steps[].',
-    inputSchema: inputSchema$5,
+    inputSchema: inputSchema$7,
     handler: browserStatusHandler,
 });
 
@@ -16496,7 +17045,7 @@ const BROWSERS = [
     'opera',
 ];
 const SESSIONS = ['persist', 'discard', 'detach'];
-const inputSchema$4 = {
+const inputSchema$6 = {
     browser: enumType(BROWSERS).optional(),
     port: numberType().int().min(1).max(65535).optional(),
     pid: numberType().int().positive().optional(),
@@ -16585,7 +17134,7 @@ const closeBrowserHandler = async (args, _ctx) => closeBrowserCore(args, {
 const closeBrowserTool = Object.freeze({
     name: 'pdl_close_browser',
     description: "Cleanly close a browser that pdl_launch_browser started — the symmetric counterpart to launch. Operates STRICTLY off the managed-launch registry, so it can NEVER touch your own/normal browser: a launch we only ATTACHED to (didn't spawn) is detached from the registry, never killed. Shutdown prefers a clean CDP Browser.close (no 'restore tabs' crash prompt), falling back to SIGTERM then SIGKILL of the spawned process. Args: target by browser, port, or pid (or all:true for every managed launch); session? = 'persist' (default — keep the profile dir), 'discard' (also delete the sandbox profile dir; ignored for the user's 'existing' profile), or 'detach' (drop the registry record, leave the browser running). With no target it does nothing (returns an error) — closing requires intent. Follow next_steps[].",
-    inputSchema: inputSchema$4,
+    inputSchema: inputSchema$6,
     handler: closeBrowserHandler,
 });
 
@@ -16684,7 +17233,7 @@ const liveManagedPorts = async (ports, probe) => {
  */
 const expectedCdpPort = (managedPorts, defaultPort) => managedPorts[managedPorts.length - 1]?.port ?? defaultPort;
 
-const inputSchema$3 = {};
+const inputSchema$5 = {};
 const HOST_NAME = 'com.pwa_debug.host';
 /** Phone hints for next_steps. Phones are optional, so these are never gaps. */
 const androidHints = (a) => {
@@ -16938,11 +17487,11 @@ const checkSetupHandler = async (_args, ctx) => checkSetupCore({
 const checkSetupTool = Object.freeze({
     name: 'pdl_check_setup',
     description: 'Diagnose pwa-debug + chrome-devtools-mcp setup and return { ok, gaps[], recommendations[], detail }. Checks: chrome-devtools-mcp registration (read from the `claude` CLI via `claude mcp get`) AND that its configured --browserUrl matches the active managed debug port (or launch.defaultPort) — flagging both not-registered and registered-at-the-wrong-port; native-messaging host manifest installed for a detected browser, the NMH launcher script present and the node binary baked into it still on disk (an nvm switch/uninstall otherwise silently breaks the extension connection), the per-profile manifest present under each ACTIVE (debug port still answering) sandbox launch\'s <user-data-dir>/NativeMessagingHosts/ (a custom --user-data-dir searches there, not the install location), bundled extension dist present, an extension ID registered, live NMH connections, AND extension-id / allow-list consistency — it derives the bundled extension\'s id from its pinned manifest key and probes any managed browser\'s debug port for loaded extension ids, flagging the case where an extension is loaded but its id is not whitelisted in allowed_origins (so it loads yet never connects). ok=true means no gaps. When gaps exist, next_steps carries the exact remediation (the `claude mcp add chrome-devtools …` snippet, the host install/register command, the host_register_extension <id> fix for a mismatch, or a pdl_install_extension pointer). detail also reports bundledExtensionId + loadedExtensionIds. Also reports phone readiness as information (never a gap): adb installed, connected Android devices, their authorization state and whether Chrome is debuggable, with what to ask the user. Cheap, no side effects. Run this first on a new machine, then chain pdl_install_extension → pdl_launch_browser.',
-    inputSchema: inputSchema$3,
+    inputSchema: inputSchema$5,
     handler: checkSetupHandler,
 });
 
-const inputSchema$2 = {
+const inputSchema$4 = {
     target: stringType().min(1).optional(),
 };
 const installExtensionCore = async (args, deps) => {
@@ -16974,11 +17523,11 @@ const installExtensionHandler = async (args, _ctx) => installExtensionCore(args,
 const installExtensionTool = Object.freeze({
     name: 'pdl_install_extension',
     description: "Copy the bundled pwa-debug extension to a folder for manual unpacked install in a Chromium browser. Args: target? (destination dir; defaults to ~/Downloads/pwa-debug-extension). Returns { source, dest } and step-by-step chrome://extensions Developer-mode 'Load unpacked' instructions in next_steps, plus the host_register_extension follow-up. Errors with build guidance if the bundled extension isn't present. Note: pdl_launch_browser sandbox-persistent/sandbox-temp preload the extension automatically, so this tool is only needed for installing into the user's normal (existing-mode) profile.",
-    inputSchema: inputSchema$2,
+    inputSchema: inputSchema$4,
     handler: installExtensionHandler,
 });
 
-const inputSchema$1 = {
+const inputSchema$3 = {
     port: numberType().int().positive().optional(),
 };
 /**
@@ -17041,7 +17590,7 @@ const registerChromeDevtoolsHandler = async (args, ctx) => registerChromeDevtool
 const registerChromeDevtoolsTool = Object.freeze({
     name: 'pdl_register_chrome_devtools',
     description: "Register the separate, optional chrome-devtools-mcp server with Claude Code on the user's behalf, pinned to the active debug port. Runs `claude mcp add chrome-devtools --scope user -- npx -y chrome-devtools-mcp@latest --browserUrl http://127.0.0.1:<port>` via the `claude` CLI. Port resolves to: the `port` arg if given, else the most recent managed launch whose debug port still answers (from pdl_launch_browser), else the host launch.defaultPort. Idempotent: no-op when already registered at the correct port; removes + re-adds when registered at the wrong port. IMPORTANT: this MUTATES the user's global (user-scope) MCP config — ALWAYS ask the user for confirmation before calling it. Because it writes a DIRECT MCP registration, a full Claude Code restart is required afterward for the tools to load (next_steps explains the restart, the context-handoff to hand the user before restarting, and the lower-friction plugin alternative that needs only /reload-plugins). Args: port? (override the debug port).",
-    inputSchema: inputSchema$1,
+    inputSchema: inputSchema$3,
     handler: registerChromeDevtoolsHandler,
 });
 
@@ -17228,11 +17777,33 @@ const makeActionHandler = (spec) => async (args, ctx) => {
     const nextSteps = [
         'located: { describedBy, matchCount } — the resolved target. action: an ActionResult { acted, defaultPrevented?, detail? }. If matchCount>1 the first match was used unless nth was given.',
     ];
+    if (spec.action === 'keyPress') {
+        const hint = keyPressHint(String(args['key'] ?? ''));
+        if (hint !== null)
+            nextSteps.push(hint);
+    }
     const acted = response.payload.action?.acted;
     if (acted === false) {
         nextSteps.push('action.acted=false — the element was found but the action could not be applied (wrong element type for this action). Check the target.');
     }
     return okResponse(data, nextSteps);
+};
+/**
+ * What a synthetic key press does NOT do. Script-dispatched key events are
+ * untrusted, so the browser skips its default action: only the page's own key
+ * handlers run. Null for keys without such a default worth flagging.
+ */
+const keyPressHint = (key) => {
+    if (key === 'Enter') {
+        return "Only the page's key handlers saw this Enter: a synthetic Enter does not submit a form. If the form should have been sent, call pdl_submit on the field (requestSubmit, the same as a real Enter).";
+    }
+    if (key === 'Tab') {
+        return 'A synthetic Tab does not move focus. Use pdl_focus on the next element.';
+    }
+    if ([...key].length === 1) {
+        return 'A synthetic key press does not insert text into the field. Use pdl_type_sequence (per-character events + value) or pdl_fill.';
+    }
+    return null;
 };
 const interactionActionTools = Object.freeze(ACTION_TOOL_SPECS.map((spec) => {
     const inputSchema = buildActionInputSchema(spec);
@@ -17437,8 +18008,9 @@ const HELP_TOPICS = Object.freeze([
             'pdl_launch_browser modes:',
             "- existing (default): the user's normal profile. Attaches if the debug port is live; if the browser runs without one, it opens a new window and reports degraded. The extension must already be installed there (pdl_install_extension).",
             '- sandbox-persistent: a dedicated dev profile under ~/.pwa-debug/profiles/<browser>/ with the extension preloaded. Most reliable choice.',
-            '- sandbox-temp: same, in a throwaway profile removed on shutdown.',
-            'Args: browser (chrome|chromium|edge|brave|vivaldi|opera, default system browser), port (default 9222), packaging (native|snap|flatpak), isolateExtensions (sandbox only; false keeps other extensions), extraArgs (startup flags, cold spawn only).',
+            '- sandbox-temp: same, in a throwaway profile; it survives host restarts while its browser runs and is deleted once the browser has exited (or by pdl_close_browser session:"discard").',
+            '- Several people at once (testing users who interact): give each a named persistent profile and its own port, e.g. pdl_launch_browser({ browser: "brave", mode: "sandbox-persistent", profileName: "alice", port: 9223 }) and the same with "bob" on 9224. Each browser connects separately; target each one by its name: extension_id: "alice" on any tool (host_status shows each connection with its persona; the <extensionId>#<instanceId> connection id works too).',
+            'Args: browser (chrome|chromium|edge|brave|vivaldi|opera, default system browser), port (default 9222), packaging (native|snap|flatpak), profileName (sandbox-persistent only; a named profile under ~/.pwa-debug/profiles/named/<browser>/<name>/), isolateExtensions (sandbox only; false keeps other extensions), extraArgs (startup flags, cold spawn only).',
             'Branded Google Chrome 137+ no longer honours --load-extension, so sandbox preload does not work there; prefer Brave, Chromium or Edge for sandbox modes.',
             'pdl_browser_status shows managed launches with a live port re-probe; pdl_close_browser closes them.',
         ],
@@ -17470,13 +18042,15 @@ const HELP_TOPICS = Object.freeze([
             '   - an app WebView: socket: "webview" or the app package (the app must enable WebView debugging).',
             '3. Pass the returned connection id ("cdp:127.0.0.1:<port>:<tab>") as extension_id to every other tool: pdl_navigate, pdl_click, pdl_tap, pdl_swipe, react_tree, store_get_state, console_tail, network_tail, sw_status, ...',
             'pdl_new_tab with that extension_id opens further phone tabs (each its own connection). pdl_cdp_detach drops a connection. adb forwards/reverses pwa-debug created are removed when the host shuts down.',
+            'Several people at once: name the phone connection with pdl_name_connection({ name: "bob", connection_id: "cdp:…" }) and target it as extension_id: "bob", next to desktop personas from pdl_launch_browser profileName (topic "browsers"). Re-attaching gives the tab a new id; name it again.',
             'layout_sweep works on a phone connection: it checks the phone\'s own size first, then the requested widths (topic "layout").',
             'Everything works on the phone except recent_events (use the tail tools instead). Capture settings (sites.allowlist / blocklist / readControls, capture.enabledKinds, capture.filters) apply to phone connections exactly as to the extension. If the tab crashes, calls say so; pdl_navigate reloads it.',
+            'Extension on the phone (optional): Chromium forks that support extensions (e.g. Bare, org.barebrowser) can run the pwa-debug extension itself. pdl_android_load_extension({ browser: "org.barebrowser", name: "dave" }) loads it with no taps (command-line file + debug app, restart) and it connects over the host\'s WebSocket link through adb reverse, since Android has no native messaging. Then target extension_id: "dave". remove: true unloads it. Stock Chrome cannot load extensions; use pdl_android_attach there.',
             'Manual fallback without the Android tools: `adb forward tcp:9223 localabstract:chrome_devtools_remote`, then pdl_cdp_targets / pdl_cdp_attach with browser_url "9223".',
             'The user can mirror the phone screen on the desktop at chrome://inspect/#devices (Inspect); pwa-debug does not need it.',
         ],
         tools: [
-            'pdl_android_devices', 'pdl_android_attach',
+            'pdl_android_devices', 'pdl_android_attach', 'pdl_android_load_extension',
             'pdl_cdp_targets', 'pdl_cdp_attach', 'pdl_cdp_detach',
             'pdl_tap', 'pdl_swipe', 'pdl_pinch', 'pdl_long_press',
         ],
@@ -17487,11 +18061,12 @@ const HELP_TOPICS = Object.freeze([
         summary: 'extension_id and tab_id, and what happens when several are connected.',
         guide: [
             'With no extension_id, tools target the single connected extension. If several are connected (several browsers or profiles), the call errors; pass extension_id from host_status activeConnections.',
+            'extension_id accepts, in order: an exact connection id, a persona name, or a bare extension id when only one profile has it. Persona names come from pdl_launch_browser profileName (named profiles) or from pdl_name_connection, which names any live connection (extension-connection names survive a host restart and expire after 24h unseen; CDP names last for the session) — e.g. a phone tab: pdl_name_connection({ name: "bob", connection_id: "cdp:127.0.0.1:9223:AB12CD34" }), then extension_id: "bob".',
             'With no tab_id, page tools target the active tab of the last-focused window. pdl_new_tab returns a tabId to pass explicitly.',
             'CDP connections (phones, browsers without the extension) have ids like "cdp:127.0.0.1:9223:AB12CD34" and appear in host_status activeConnections with kind "cdp". Pass that id as extension_id; tab_id is ignored because each CDP connection is exactly one tab.',
             'If session_ping returns pageWorld:null with a pageWorldError code, follow its next_steps (refresh the tab, Brave Shields, CSP, restricted URL, etc.).',
         ],
-        tools: ['host_status', 'session_ping', 'pdl_android_attach', 'pdl_cdp_targets', 'pdl_cdp_attach'],
+        tools: ['host_status', 'session_ping', 'pdl_name_connection', 'pdl_android_attach', 'pdl_cdp_targets', 'pdl_cdp_attach'],
     }),
     topic({
         id: 'settings',
@@ -17705,7 +18280,7 @@ const resolveHelp = (query, topics, tools) => {
     return renderOverview(topics, tools.length);
 };
 
-const inputSchema = {
+const inputSchema$2 = {
     topic: stringType()
         .optional()
         .describe(`How-to topic id: ${HELP_TOPICS.map((t) => t.id).join(' | ')}. Omit for the overview.`),
@@ -17720,7 +18295,7 @@ const inputSchema = {
 const createHelpTool = (getTools) => Object.freeze({
     name: 'pdl_help',
     description: "How to use pwa-debug, as data. Call with no args for the overview: what pwa-debug can do (you can navigate, click, type and read app state yourself, with no screenshots needed), the startup sequence, and the list of how-to topics. Pass topic (e.g. 'control', 'reading_state', 'mobile', 'pwa') for a how-to, or tool (e.g. 'pdl_click') for that tool's full description and parameters, read from the live registry. Cheap, no side effects; call it whenever you are unsure what pwa-debug can do or how to call a tool.",
-    inputSchema,
+    inputSchema: inputSchema$2,
     handler: async (args) => {
         const result = resolveHelp({ ...(args.topic !== undefined ? { topic: args.topic } : {}), ...(args.tool !== undefined ? { tool: args.tool } : {}) }, HELP_TOPICS, getTools());
         return result.ok
@@ -17837,6 +18412,59 @@ const cdpDetachTool = Object.freeze({
 });
 const CDP_TOOLS = Object.freeze([cdpTargetsTool, cdpAttachTool, cdpDetachTool]);
 
+const inputSchema$1 = {
+    name: stringType()
+        .refine(isValidProfileName, 'name must be 1-32 chars of A-Z a-z 0-9 _ - (not shaped like an extension id)')
+        .describe("Persona name to give the connection, e.g. 'bob'. Then pass extension_id: 'bob' to any tool."),
+    connection_id: stringType()
+        .min(1)
+        .optional()
+        .describe('The connection to name: an id from host_status activeConnections (cdp:… for a phone, extId#instanceId for a browser profile). Omit when exactly one connection is live.'),
+    remove: booleanType().optional().describe('Drop the name instead of setting it.'),
+};
+/**
+ * Name a live connection for this host session, or drop a name. A name a
+ * named launch (pdl_launch_browser profileName) already owns is refused, so a
+ * persona name always means one thing.
+ */
+const nameConnectionHandler = async (args, ctx) => {
+    if (ctx.nameConnection === undefined || ctx.unnameConnection === undefined) {
+        return errorResponse$1('connection naming is not available in this host process', [
+            'Rebuild/restart the pwa-debug host.',
+        ]);
+    }
+    if (args.remove === true) {
+        return ctx.unnameConnection(args.name)
+            ? okResponse({ name: args.name, removed: true }, [`'${args.name}' no longer names a connection.`])
+            : errorResponse$1(`'${args.name}' is not a connection name (only names set with pdl_name_connection can be removed).`, [
+                'host_status shows each connection with its persona name.',
+            ]);
+    }
+    const launched = (ctx.personas?.() ?? []).find((p) => p.name === args.name && p.source !== 'named');
+    if (launched !== undefined) {
+        return errorResponse$1(`'${args.name}' is already the persona of a named launch (${launched.browser}, port ${launched.port ?? '?'}).`, ['Pick another name; launched personas are targeted by their profileName already.']);
+    }
+    const target = resolveTarget$1(ctx, args.connection_id);
+    if (!target.ok) {
+        return errorResponse$1(target.error, [
+            'Pass connection_id from host_status activeConnections (for a phone: the cdp:… id pdl_android_attach returned).',
+        ]);
+    }
+    ctx.nameConnection(args.name, target.extensionId);
+    return okResponse({ name: args.name, connectionId: target.extensionId }, [
+        `'${args.name}' now names ${target.extensionId}. Pass extension_id: '${args.name}' to any pwa-debug tool.`,
+        target.extensionId.startsWith('cdp:')
+            ? 'The name lasts for this host session. A CDP connection (phone tab, attached page) gets a new id when it is re-attached: name the new one again.'
+            : 'The name survives a host restart, and expires after 24h without this connection being seen.',
+    ]);
+};
+const nameConnectionTool = Object.freeze({
+    name: 'pdl_name_connection',
+    description: "Give a live connection a persona name, so tools accept extension_id: '<name>'. Use it for connections pwa-debug did not launch with a profileName — an Android phone tab from pdl_android_attach (cdp:… id), a page attached with pdl_cdp_attach, or your existing browser profile — e.g. alice in a desktop Brave profile and bob on a real phone. Args: name (1-32 chars [A-Za-z0-9_-]), connection_id? (from host_status activeConnections; omit when exactly one connection is live), remove? (drop the name). Names of named launches cannot be reused. Names of extension connections (stable ids) survive a host restart but expire after 24h without the connection being seen, so new test runs start clean; names of CDP connections (phone tabs, attached pages) last for this host session only, and a re-attached CDP page gets a new id, so name it again.",
+    inputSchema: inputSchema$1,
+    handler: nameConnectionHandler,
+});
+
 const NO_ANDROID = errorResponse$1('Android support is not available in this host process', [
     'This host was started without the Android bridge (older build or test context). Rebuild/restart the pwa-debug host.',
 ]);
@@ -17866,8 +18494,15 @@ const STEPS_BY_KIND = Object.freeze({
     attach_failed: [
         'Reached the phone browser but could not attach to a page. If several tabs are open pass url_contains or target_id; or pass open_url to open a fresh tab.',
     ],
+    no_browser: [
+        'Open the extension-capable browser on the phone (e.g. Bare, package org.barebrowser) so it shows up, or pass browser: "<package>". Stock Chrome on Android cannot load extensions; drive it with pdl_android_attach instead.',
+    ],
+    provision_failed: [
+        'An adb step failed; the error names it. Check the phone is unlocked and still authorized (pdl_android_devices), then retry. remove: true undoes the steps that ran.',
+    ],
 });
-const failure = (f) => errorResponse$1(f.message, [
+/** Error response for an Android bridge failure, with what to tell the user. */
+const androidFailureResponse = (f) => errorResponse$1(f.message, [
     ...STEPS_BY_KIND[f.kind],
     ...(f.candidates !== undefined && f.candidates.length > 0
         ? [`Tabs on the phone: ${f.candidates.map((c) => `${c.id.slice(0, 8)} ${c.url}`).join(' | ')}.`]
@@ -17899,7 +18534,7 @@ const devicesHandler = async (_args, ctx) => {
         return NO_ANDROID;
     const r = await ctx.android.devices();
     if (!r.ok)
-        return failure(r);
+        return androidFailureResponse(r);
     const ready = r.devices.filter((d) => d.state === 'device');
     return okResponse({ adbPath: r.adbPath, devices: r.devices }, r.devices.length === 0
         ? STEPS_BY_KIND.no_device
@@ -17925,7 +18560,7 @@ const attachHandler = async (args, ctx) => {
         ...(args.reverse_ports !== undefined ? { reversePorts: args.reverse_ports } : {}),
     });
     if (!r.ok)
-        return failure(r);
+        return androidFailureResponse(r);
     return okResponse(r, [
         `Attached to the phone (${r.model ?? r.serial}). Pass extension_id: "${r.connectionId}" to the other pwa-debug tools: pdl_navigate, pdl_click, pdl_tap, pdl_swipe, react_tree, store_get_state, console_tail, network_tail, sw_status, ... The user sees every action live on the phone.`,
         ...(r.reversed.length > 0
@@ -17948,6 +18583,97 @@ const androidAttachTool = Object.freeze({
     handler: attachHandler,
 });
 const ANDROID_TOOLS = Object.freeze([androidDevicesTool, androidAttachTool]);
+
+const DEFAULT_WAIT_MS = 20_000;
+const POLL_MS = 500;
+const inputSchema = {
+    serial: stringType().min(1).optional().describe('Device serial from pdl_android_devices; optional when one phone is connected.'),
+    browser: stringType()
+        .min(1)
+        .optional()
+        .describe('Browser package, e.g. "org.barebrowser". Default: the only running extension-capable browser.'),
+    name: stringType()
+        .refine(isValidProfileName, 'name must be 1-32 chars of A-Z a-z 0-9 _ -')
+        .optional()
+        .describe("Persona name for the phone's extension connection, so tools take extension_id: '<name>'."),
+    remove: booleanType().optional().describe('Unload instead: remove the command-line file and the copied extension, clear the debug app, restart the browser.'),
+    wait_ms: numberType().int().min(0).max(60_000).optional().describe('How long to wait for the extension to connect after the restart (default 20000).'),
+};
+const extensionIds = (ctx) => new Set(ctx.ipcServer.listConnections().filter((c) => c.kind !== 'cdp').map((c) => c.extensionId));
+const waitForNewConnection = async (ctx, before, waitMs) => {
+    const deadline = Date.now() + waitMs;
+    for (;;) {
+        const fresh = [...extensionIds(ctx)].find((id) => !before.has(id));
+        if (fresh !== undefined)
+            return fresh;
+        if (Date.now() >= deadline)
+            return null;
+        await new Promise((r) => setTimeout(r, POLL_MS));
+    }
+};
+/** Connections from `before` that disappeared within waitMs (empty if none). */
+const waitForGoneConnections = async (ctx, before, waitMs) => {
+    const deadline = Date.now() + waitMs;
+    for (;;) {
+        const now = extensionIds(ctx);
+        const gone = [...before].filter((id) => !now.has(id));
+        if (gone.length > 0 || Date.now() >= deadline)
+            return gone;
+        await new Promise((r) => setTimeout(r, POLL_MS));
+    }
+};
+const androidLoadExtensionHandler = async (args, ctx) => {
+    if (ctx.android?.provisionExtension === undefined) {
+        return errorResponse$1('Android support is not available in this host process', ['Rebuild/restart the pwa-debug host.']);
+    }
+    const before = extensionIds(ctx);
+    const extensionDir = resolveExtensionPath(process.env);
+    const r = await ctx.android.provisionExtension({
+        ...(args.serial !== undefined ? { serial: args.serial } : {}),
+        ...(args.browser !== undefined ? { browser: args.browser } : {}),
+        ...(args.remove !== undefined ? { remove: args.remove } : {}),
+        ...(extensionDir !== null ? { extensionDir } : {}),
+        linkPort: WS_LINK_PORT,
+    });
+    if (!r.ok)
+        return androidFailureResponse(r);
+    if (r.removed) {
+        // The phone's extension connection drops when the browser restarts
+        // without it; forget names that pointed at it so they cannot go stale.
+        const gone = await waitForGoneConnections(ctx, before, Math.min(args.wait_ms ?? DEFAULT_WAIT_MS, 8_000));
+        if (gone.length > 0)
+            ctx.dropNamesFor?.(gone);
+        return okResponse({ ...r, disconnected: gone }, [
+            `Unloaded the pwa-debug extension from ${r.browser} and restarted it.${gone.length > 0 ? ` Its connection (${gone.join(', ')}) is gone and names pointing at it were dropped.` : ''} The adb reverse for port ${WS_LINK_PORT} is left in place (harmless).`,
+        ]);
+    }
+    const connectionId = await waitForNewConnection(ctx, before, args.wait_ms ?? DEFAULT_WAIT_MS);
+    if (connectionId === null) {
+        return errorResponse$1(`${r.browser} restarted with the extension in place, but no extension connection reached the host within ${(args.wait_ms ?? DEFAULT_WAIT_MS) / 1000}s.`, [
+            `Ran: ${r.steps.join('; ')}.`,
+            'Likely causes: (1) a copy of the same extension installed another way (e.g. a CRX) takes precedence — remove it in the browser\'s extension manager and run this again; (2) the browser does not support extensions or ignores the command-line file; (3) the host\'s WebSocket link is not running (host_status / host stderr says why, e.g. port in use).',
+            'pdl_android_attach still drives the browser\'s pages over CDP meanwhile.',
+        ]);
+    }
+    const named = args.name !== undefined
+        ? await nameConnectionHandler({ name: args.name, connection_id: connectionId }, ctx)
+        : null;
+    return okResponse({ ...r, connectionId, ...(named?.ok === true ? { name: args.name } : {}) }, [
+        `The pwa-debug extension is running in ${r.browser} on the phone and connected over the WebSocket link as ${connectionId}.`,
+        args.name !== undefined
+            ? named?.ok === true
+                ? `Target it with extension_id: '${args.name}' on any tool.`
+                : `Naming it failed: ${named?.error ?? 'unknown error'}. Use the connection id instead.`
+            : `Pass extension_id: '${connectionId}' to any tool, or name it with pdl_name_connection.`,
+        'It loads on every start of the browser while the command-line file is there; remove: true unloads it.',
+    ]);
+};
+const androidLoadExtensionTool = Object.freeze({
+    name: 'pdl_android_load_extension',
+    description: "Load the pwa-debug extension into an extension-capable Android browser (a Chromium fork such as Bare, org.barebrowser) over adb with no taps — the phone counterpart of the desktop --load-extension launch. Copies the bundled extension to the phone, marks the browser as the debug app so it reads /data/local/tmp/chrome-command-line, writes --load-extension there, maps the host's WebSocket link with adb reverse (Android has no native messaging, so the extension connects over it), restarts the browser and waits for the extension to connect. Returns the connection id; name? sets a persona name. remove: true unloads it. Stock Chrome on Android has no extension system — use pdl_android_attach for it. Args: serial?, browser?, name?, remove?, wait_ms?.",
+    inputSchema,
+    handler: androidLoadExtensionHandler,
+});
 
 // Each per-tool ToolDef<X> is variant-incompatible with ToolDef<ZodRawShape>
 // (handler arg is contravariant). The runtime contract is identical, so we
@@ -18021,7 +18747,9 @@ const BASE_TOOLS = Object.freeze([
     layoutSweepStatusTool,
     layoutSweepCancelTool,
     ...CDP_TOOLS,
+    nameConnectionTool,
     ...ANDROID_TOOLS,
+    androidLoadExtensionTool,
     ...interactionActionTools,
 ]);
 // pdl_help documents the registry it belongs to, so it reads TOOLS lazily.
@@ -18033,6 +18761,7 @@ const TOOLS = Object.freeze([
 const DEFAULT_TIMEOUT_MS = 5000;
 const snapshotConn = (c) => Object.freeze({
     extensionId: c.extensionId,
+    ...(c.instanceId !== undefined && { instanceId: c.instanceId }),
     connectedAt: c.connectedAt,
     lastSeenAt: c.lastSeenAt,
 });
@@ -18064,10 +18793,81 @@ const createIpcServer = async (opts) => {
             }
         }
     };
-    const handleSocket = (socket) => {
+    const attachChannel = (channel) => {
         let registeredId = null;
+        const receive = (env) => {
+            if (env.type === 'register') {
+                if (registeredId !== null)
+                    return;
+                // Keyed per browser profile when the extension sent an instanceId,
+                // so two browsers loading the same extension id coexist. The same
+                // key re-registering (that profile's SW restarted) replaces.
+                const connId = connectionIdOf(env.extensionId, env.instanceId);
+                const prior = connections.get(connId);
+                if (prior) {
+                    connections.delete(connId);
+                    rejectPendingFor(connId, `ipc server: connection replaced for ${connId}`);
+                    prior.channel.destroy();
+                }
+                registeredId = connId;
+                const now = Date.now();
+                const conn = {
+                    extensionId: connId,
+                    ...(env.instanceId !== undefined && { instanceId: env.instanceId }),
+                    channel,
+                    connectedAt: now,
+                    lastSeenAt: now,
+                };
+                connections.set(connId, conn);
+                opts.onRegister?.(snapshotConn(conn));
+                return;
+            }
+            if (registeredId === null) {
+                channel.destroy();
+                return;
+            }
+            const conn = connections.get(registeredId);
+            if (!conn)
+                return;
+            conn.lastSeenAt = Date.now();
+            if (env.type === 'response') {
+                const p = pending.get(env.requestId);
+                if (p && p.extensionId === registeredId) {
+                    clearTimeout(p.timeoutHandle);
+                    pending.delete(env.requestId);
+                    p.resolve(env);
+                }
+            }
+            else if (env.type === 'request') {
+                opts.onRequest?.(registeredId, env);
+            }
+            else if (env.type === 'event') {
+                opts.onEvent?.(registeredId, env);
+            }
+        };
+        const closed = () => {
+            if (registeredId === null)
+                return;
+            const conn = connections.get(registeredId);
+            if (conn && conn.channel === channel) {
+                connections.delete(registeredId);
+                rejectPendingFor(registeredId, `ipc server: connection closed for ${registeredId}`);
+                opts.onDisconnect?.(registeredId);
+            }
+        };
+        return Object.freeze({ receive, closed });
+    };
+    const handleSocket = (socket) => {
         const reader = createIpcFrameReader();
-        const onData = (chunk) => {
+        const handle = attachChannel(Object.freeze({
+            send: (env) => {
+                socket.write(encodeIpcEnvelope(env));
+            },
+            destroy: () => {
+                socket.destroy();
+            },
+        }));
+        socket.on('data', (chunk) => {
             let envelopes;
             try {
                 envelopes = reader.push(chunk);
@@ -18076,64 +18876,10 @@ const createIpcServer = async (opts) => {
                 socket.destroy(err);
                 return;
             }
-            for (const env of envelopes) {
-                if (env.type === 'register') {
-                    if (registeredId !== null)
-                        continue;
-                    const prior = connections.get(env.extensionId);
-                    if (prior) {
-                        connections.delete(env.extensionId);
-                        rejectPendingFor(env.extensionId, `ipc server: connection replaced for ${env.extensionId}`);
-                        prior.socket.destroy();
-                    }
-                    registeredId = env.extensionId;
-                    const now = Date.now();
-                    const conn = {
-                        extensionId: env.extensionId,
-                        socket,
-                        connectedAt: now,
-                        lastSeenAt: now,
-                    };
-                    connections.set(env.extensionId, conn);
-                    opts.onRegister?.(snapshotConn(conn));
-                    continue;
-                }
-                if (registeredId === null) {
-                    socket.destroy(new Error('ipc server: client sent envelope before register'));
-                    return;
-                }
-                const conn = connections.get(registeredId);
-                if (!conn)
-                    continue;
-                conn.lastSeenAt = Date.now();
-                if (env.type === 'response') {
-                    const p = pending.get(env.requestId);
-                    if (p && p.extensionId === registeredId) {
-                        clearTimeout(p.timeoutHandle);
-                        pending.delete(env.requestId);
-                        p.resolve(env);
-                    }
-                }
-                else if (env.type === 'request') {
-                    opts.onRequest?.(registeredId, env);
-                }
-                else if (env.type === 'event') {
-                    opts.onEvent?.(registeredId, env);
-                }
-            }
-        };
-        const onClose = () => {
-            if (registeredId === null)
-                return;
-            const conn = connections.get(registeredId);
-            if (conn && conn.socket === socket) {
-                connections.delete(registeredId);
-                rejectPendingFor(registeredId, `ipc server: connection closed for ${registeredId}`);
-                opts.onDisconnect?.(registeredId);
-            }
-        };
-        socket.on('data', onData);
-        socket.on('close', onClose);
+            for (const env of envelopes)
+                handle.receive(env);
+        });
+        socket.on('close', () => handle.closed());
         socket.on('error', () => {
             // 'close' will follow; intentional no-op to avoid uncaught error events.
         });
@@ -18185,7 +18931,7 @@ const createIpcServer = async (opts) => {
             });
         }
         try {
-            conn.socket.write(encodeIpcEnvelope(env));
+            conn.channel.send(env);
             return Object.freeze({ ok: true });
         }
         catch (err) {
@@ -18222,7 +18968,7 @@ const createIpcServer = async (opts) => {
         }
         pending.clear();
         for (const conn of connections.values()) {
-            conn.socket.destroy();
+            conn.channel.destroy();
         }
         connections.clear();
         await Promise.all(servers.map((s) => new Promise((resolve, reject) => {
@@ -18239,7 +18985,7 @@ const createIpcServer = async (opts) => {
             }));
         }
     };
-    return Object.freeze({ close, sendTo, request, listConnections });
+    return Object.freeze({ close, sendTo, request, listConnections, attachChannel });
 };
 
 /**
@@ -18451,6 +19197,363 @@ const createSettingsStore = (options = {}) => {
         subscribers.clear();
     };
     return { init, getSetting, getAll, setSetting, subscribe, dispose };
+};
+
+/**
+ * Connection names: a persona-style alias from a name to a live connection id
+ * of any kind (an extension connection, extId#instanceId, or a CDP connection
+ * such as a phone tab). Lets connections pwa-debug did not launch with a
+ * profileName (phones, the user's existing profile) be targeted by name.
+ *
+ * Persistence is deliberately narrow, because pwa-debug is for testing and
+ * fresh sessions are the norm: only names of EXTENSION connections are saved
+ * (their ids are stable for a browser profile; CDP ids change on every
+ * attach), and a saved name expires once its connection has not been seen
+ * live for NAME_MAX_AGE_MS. The goal is to survive a rare host restart in the
+ * middle of a test run, not to carry names between runs.
+ */
+/** A saved name older than this (since its connection was last live) is dropped. */
+const NAME_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+/** Only extension connections keep their id across restarts. */
+const isPersistableConnection = (connectionId) => !connectionId.startsWith('cdp:');
+/** Validate a saved-names file; malformed entries are dropped, never thrown. */
+const parseSavedNames = (raw) => Object.freeze((Array.isArray(raw) ? raw : []).flatMap((e) => {
+    if (e === null || typeof e !== 'object')
+        return [];
+    const o = e;
+    return typeof o['name'] === 'string' &&
+        typeof o['connectionId'] === 'string' &&
+        typeof o['lastSeenAt'] === 'number'
+        ? [Object.freeze({ name: o['name'], connectionId: o['connectionId'], lastSeenAt: o['lastSeenAt'] })]
+        : [];
+}));
+/** Saved names still worth restoring: persistable and seen within maxAgeMs. */
+const freshSavedNames = (saved, now, maxAgeMs = NAME_MAX_AGE_MS) => Object.freeze(saved.filter((s) => isPersistableConnection(s.connectionId) && now - s.lastSeenAt <= maxAgeMs));
+/**
+ * What to write: persistable names only, with lastSeenAt refreshed for those
+ * whose connection is live now.
+ */
+const namesToSave = (entries, isLive, now) => Object.freeze(entries
+    .filter((e) => isPersistableConnection(e.connectionId))
+    .map((e) => (isLive(e.connectionId) ? Object.freeze({ ...e, lastSeenAt: now }) : e)));
+const createConnectionNameStore = (deps = {}) => {
+    const now = deps.now ?? Date.now;
+    const isLive = deps.isLive ?? (() => false);
+    let entries = Object.freeze([...(deps.initial ?? [])]);
+    const save = () => deps.persist === undefined
+        ? Promise.resolve()
+        : deps.persist(namesToSave(entries, isLive, now())).catch(() => undefined);
+    return Object.freeze({
+        set: (name, connectionId) => {
+            entries = Object.freeze([
+                ...entries.filter((e) => e.name !== name),
+                Object.freeze({ name, connectionId, lastSeenAt: now() }),
+            ]);
+            void save();
+        },
+        remove: (name) => {
+            const had = entries.some((e) => e.name === name);
+            entries = Object.freeze(entries.filter((e) => e.name !== name));
+            if (had)
+                void save();
+            return had;
+        },
+        removeForConnections: (connectionIds) => {
+            const drop = new Set(connectionIds);
+            const kept = entries.filter((e) => !drop.has(e.connectionId));
+            if (kept.length === entries.length)
+                return;
+            entries = Object.freeze(kept);
+            void save();
+        },
+        list: () => Object.freeze(entries.map((e) => Object.freeze({ name: e.name, connectionId: e.connectionId }))),
+        checkpoint: save,
+    });
+};
+
+const TIMEOUT_RE = /timed out/i;
+/** Pure: append a hint to a timed-out error message (unchanged otherwise). */
+const withTimeoutHint = (message, hint) => hint === null || !TIMEOUT_RE.test(message) ? message : `${message}. ${hint}`;
+/**
+ * Wrap a transport so a timed-out request carries the explainer's hint in its
+ * error, whether the transport resolves with an error envelope or rejects.
+ * Used for phone connections, where the usual cause is the browser sitting in
+ * the background (Android freezes it), which the generic timeout hides.
+ */
+const withTimeoutHints = (transport, explain) => {
+    const hintFor = async (id, message) => TIMEOUT_RE.test(message) ? withTimeoutHint(message, await explain(id).catch(() => null)) : message;
+    const request = async (id, env, opts) => {
+        let response;
+        try {
+            response = await transport.request(id, env, opts);
+        }
+        catch (err) {
+            throw new Error(await hintFor(id, err.message));
+        }
+        if (response.error === undefined)
+            return response;
+        const message = await hintFor(id, response.error.message);
+        return message === response.error.message
+            ? response
+            : Object.freeze({ ...response, error: Object.freeze({ message }) });
+    };
+    return Object.freeze({ ...transport, request });
+};
+
+/**
+ * Minimal RFC 6455 framing for the host's WebSocket link (server side).
+ * Pure: the handshake key transform, frame encoding (server frames are never
+ * masked) and an incremental decoder that unmasks client frames and joins
+ * fragmented messages. Only what the extension link needs: text messages,
+ * ping/pong and close. No extensions (permessage-deflate is not negotiated).
+ */
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+/** Max size of one message (frames joined); larger ones close the link. */
+const MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
+const OPCODE = Object.freeze({
+    continuation: 0x0,
+    text: 0x1,
+    binary: 0x2,
+    close: 0x8,
+    ping: 0x9,
+    pong: 0xa,
+});
+/** Sec-WebSocket-Accept for a client's Sec-WebSocket-Key. */
+const acceptKeyFor = (clientKey) => createHash('sha1').update(clientKey + WS_GUID).digest('base64');
+/** One complete server frame (FIN set, unmasked). */
+const encodeFrame = (opcode, payload) => {
+    const len = payload.length;
+    const head = len < 126
+        ? Buffer.from([0x80 | opcode, len])
+        : len < 0x10000
+            ? Buffer.from([0x80 | opcode, 126, len >> 8, len & 0xff])
+            : (() => {
+                const b = Buffer.alloc(10);
+                b[0] = 0x80 | opcode;
+                b[1] = 127;
+                b.writeBigUInt64BE(BigInt(len), 2);
+                return b;
+            })();
+    return Buffer.concat([head, payload]);
+};
+const encodeText = (text) => encodeFrame(OPCODE.text, Buffer.from(text, 'utf8'));
+/** Close frame with a status code (and optional reason). */
+const encodeClose = (code, reason = '') => {
+    const r = Buffer.from(reason, 'utf8');
+    const p = Buffer.alloc(2 + r.length);
+    p.writeUInt16BE(code, 0);
+    r.copy(p, 2);
+    return encodeFrame(OPCODE.close, p);
+};
+/**
+ * Incremental client-frame decoder. Client frames must be masked (RFC 6455
+ * 5.1); an unmasked one, an oversized message or a stray continuation is a
+ * protocol error and the caller closes the link.
+ */
+const createWsDecoder = () => {
+    let buf = Buffer.alloc(0);
+    let fragments = [];
+    let fragmentOpcode = null;
+    let fragmentBytes = 0;
+    const push = (chunk) => {
+        buf = buf.length === 0 ? chunk : Buffer.concat([buf, chunk]);
+        const messages = [];
+        for (;;) {
+            if (buf.length < 2)
+                break;
+            const b0 = buf[0];
+            const b1 = buf[1];
+            const fin = (b0 & 0x80) !== 0;
+            const opcode = b0 & 0x0f;
+            const masked = (b1 & 0x80) !== 0;
+            let len = b1 & 0x7f;
+            let offset = 2;
+            if (len === 126) {
+                if (buf.length < 4)
+                    break;
+                len = buf.readUInt16BE(2);
+                offset = 4;
+            }
+            else if (len === 127) {
+                if (buf.length < 10)
+                    break;
+                const big = buf.readBigUInt64BE(2);
+                if (big > BigInt(MAX_MESSAGE_BYTES))
+                    return { ok: false, error: 'frame too large' };
+                len = Number(big);
+                offset = 10;
+            }
+            if (!masked)
+                return { ok: false, error: 'client frame not masked' };
+            if (len > MAX_MESSAGE_BYTES)
+                return { ok: false, error: 'frame too large' };
+            if (buf.length < offset + 4 + len)
+                break;
+            const mask = buf.subarray(offset, offset + 4);
+            const payload = Buffer.from(buf.subarray(offset + 4, offset + 4 + len));
+            for (let i = 0; i < payload.length; i += 1)
+                payload[i] = payload[i] ^ mask[i % 4];
+            buf = buf.subarray(offset + 4 + len);
+            if (opcode === OPCODE.close) {
+                messages.push({ kind: 'close', ...(payload.length >= 2 ? { code: payload.readUInt16BE(0) } : {}) });
+                continue;
+            }
+            if (opcode === OPCODE.ping) {
+                messages.push({ kind: 'ping', data: payload });
+                continue;
+            }
+            if (opcode === OPCODE.pong) {
+                messages.push({ kind: 'pong' });
+                continue;
+            }
+            if (opcode === OPCODE.continuation) {
+                if (fragmentOpcode === null)
+                    return { ok: false, error: 'continuation without a started message' };
+            }
+            else if (opcode === OPCODE.text || opcode === OPCODE.binary) {
+                if (fragmentOpcode !== null)
+                    return { ok: false, error: 'new message before the previous one finished' };
+                fragmentOpcode = opcode;
+            }
+            else {
+                return { ok: false, error: `unsupported opcode ${opcode}` };
+            }
+            fragments.push(payload);
+            fragmentBytes += payload.length;
+            if (fragmentBytes > MAX_MESSAGE_BYTES)
+                return { ok: false, error: 'message too large' };
+            if (fin) {
+                const data = Buffer.concat(fragments);
+                messages.push(fragmentOpcode === OPCODE.text ? { kind: 'text', text: data.toString('utf8') } : { kind: 'binary', data });
+                fragments = [];
+                fragmentOpcode = null;
+                fragmentBytes = 0;
+            }
+        }
+        return { ok: true, messages };
+    };
+    return Object.freeze({ push });
+};
+
+/**
+ * The host's WebSocket link: an HTTP server on 127.0.0.1 that upgrades
+ * requests on WS_LINK_PATH from a pwa-debug extension and hands each socket
+ * to the IPC server as one more connection (same envelopes as native
+ * messaging). Used where native messaging is unavailable — Android browsers
+ * reach it through `adb reverse`.
+ *
+ * Only extension origins the caller allows are accepted (any web page could
+ * otherwise open a socket to localhost). The extension id comes from the
+ * Origin header and overrides whatever the register frame claims.
+ */
+/** Pure: the extension id in a chrome-extension:// origin, else null. */
+const extensionIdOfOrigin = (origin) => {
+    const m = /^chrome-extension:\/\/([a-p]{32})\/?$/.exec(origin ?? '');
+    return m?.[1] ?? null;
+};
+/**
+ * Pure: the envelope to hand the IPC server for an incoming register frame —
+ * the Origin-derived id replaces the claimed one; the instance id is kept.
+ */
+const registerFromOrigin = (env, originId) => env.type === 'register'
+    ? Object.freeze({ ...env, extensionId: originId })
+    : env;
+const reject = (socket, status) => {
+    socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+};
+const startWsLinkServer = async (opts) => {
+    const log = opts.log ?? (() => undefined);
+    const sockets = new Set();
+    const server = createServer$1((_req, res) => {
+        res.writeHead(426, { 'content-type': 'text/plain' }).end('pwa-debug WebSocket link: upgrade required\n');
+    });
+    server.on('upgrade', (req, socket, head) => {
+        void (async () => {
+            const key = req.headers['sec-websocket-key'];
+            const isUpgrade = req.url?.split('?')[0] === WS_LINK_PATH &&
+                String(req.headers.upgrade ?? '').toLowerCase() === 'websocket' &&
+                typeof key === 'string';
+            if (!isUpgrade)
+                return reject(socket, '400 Bad Request');
+            const originId = await opts.allowOrigin(String(req.headers.origin ?? '')).catch(() => null);
+            if (originId === null) {
+                log(`ws link: refused origin ${String(req.headers.origin ?? '(none)')}`);
+                return reject(socket, '403 Forbidden');
+            }
+            socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+                `Sec-WebSocket-Accept: ${acceptKeyFor(key)}\r\n\r\n`);
+            sockets.add(socket);
+            log(`ws link: connected ${originId}`);
+            let open = true;
+            const shut = (code, reason) => {
+                if (!open)
+                    return;
+                open = false;
+                try {
+                    socket.write(encodeClose(code, reason));
+                }
+                catch {
+                    /* already gone */
+                }
+                socket.end();
+            };
+            const handle = opts.attachChannel(Object.freeze({
+                send: (env) => {
+                    if (!open)
+                        throw new Error('ws link: socket closed');
+                    socket.write(encodeText(JSON.stringify(env)));
+                },
+                destroy: () => shut(1000, 'replaced'),
+            }));
+            const decoder = createWsDecoder();
+            const onData = (chunk) => {
+                const r = decoder.push(chunk);
+                if (!r.ok)
+                    return shut(1002, r.error);
+                for (const m of r.messages) {
+                    if (m.kind === 'ping')
+                        socket.write(encodeFrame(OPCODE.pong, m.data));
+                    else if (m.kind === 'close')
+                        shut(1000, 'bye');
+                    else if (m.kind === 'text') {
+                        let env;
+                        try {
+                            env = parseIpcEnvelope(JSON.parse(m.text));
+                        }
+                        catch (err) {
+                            return shut(1007, `bad envelope: ${err.message}`.slice(0, 120));
+                        }
+                        handle.receive(registerFromOrigin(env, originId));
+                    }
+                }
+            };
+            socket.on('data', onData);
+            socket.on('close', () => {
+                open = false;
+                sockets.delete(socket);
+                handle.closed();
+            });
+            socket.on('error', () => {
+                // 'close' follows
+            });
+            if (head.length > 0)
+                onData(head);
+        })();
+    });
+    await new Promise((resolve, rejectListen) => {
+        server.once('error', rejectListen);
+        server.listen(opts.port, '127.0.0.1', () => {
+            server.off('error', rejectListen);
+            resolve();
+        });
+    });
+    const close = async () => {
+        for (const s of sockets)
+            s.destroy();
+        sockets.clear();
+        await new Promise((resolve) => server.close(() => resolve()));
+    };
+    return Object.freeze({ port: opts.port, connectionCount: () => sockets.size, close });
 };
 
 /**
@@ -18917,6 +20020,11 @@ const classifySocket = (socket) => {
     const webview = /^webview_devtools_remote_(\d+)$/.exec(socket);
     if (webview)
         return Object.freeze({ socket, kind: 'webview', pid: Number(webview[1]) });
+    // Chromium forks (Bare, Kiwi-style builds, …) name theirs
+    // chrome_devtools_remote_<pid>; the package is resolved from the pid.
+    const withPid = /^.+_devtools_remote_(\d+)$/.exec(socket);
+    if (withPid)
+        return Object.freeze({ socket, kind: 'browser', pid: Number(withPid[1]) });
     const pkg = /^(.+)_devtools_remote$/.exec(socket)?.[1];
     return Object.freeze({ socket, kind: 'browser', ...(pkg !== undefined ? { package: pkg } : {}) });
 };
@@ -18968,6 +20076,15 @@ const adbPathCandidates = (env, platform) => {
     ].filter((r) => typeof r === 'string' && r !== '');
     return Object.freeze([...new Set(roots.map((r) => join(r, 'platform-tools', exe)))]);
 };
+/**
+ * `dumpsys activity activities` -> the package of the app in the foreground
+ * (topResumedActivity, or mResumedActivity on older Android), or null.
+ */
+const parseForegroundPackage = (stdout) => {
+    const m = /topResumedActivity=ActivityRecord\{\S+ \S+ ([A-Za-z0-9_.]+)\//.exec(stdout) ??
+        /mResumedActivity: ActivityRecord\{\S+ \S+ ([A-Za-z0-9_.]+)\//.exec(stdout);
+    return m?.[1] ?? null;
+};
 
 const ok = (value) => Object.freeze({ ok: true, value });
 const fail$1 = (kind, message) => Object.freeze({ ok: false, kind, message });
@@ -19001,19 +20118,26 @@ const packageForPid = async (adb, serial, pid) => {
     const name = r.value.split('\0')[0]?.trim();
     return name !== undefined && name !== '' ? name : undefined;
 };
-/** DevTools sockets on a device; WebView sockets get their app package. */
+/** DevTools sockets on a device; sockets named by pid get their app package. */
 const listSockets = async (adb, serial) => {
     const r = await run(adb, ['-s', serial, 'shell', 'cat', '/proc/net/unix']);
     if (!r.ok)
         return r;
     const sockets = parseDevtoolsSockets(r.value);
     const resolved = await Promise.all(sockets.map(async (s) => {
-        if (s.kind !== 'webview' || s.pid === undefined)
+        if (s.package !== undefined || s.pid === undefined)
             return s;
         const pkg = await packageForPid(adb, serial, s.pid);
         return pkg !== undefined ? Object.freeze({ ...s, package: pkg }) : s;
     }));
     return ok(Object.freeze(resolved));
+};
+/** Run one adb command against a device (`adb -s <serial> <args…>`). */
+const runOnDevice = (adb, serial, args) => run(adb, ['-s', serial, ...args]);
+/** The package of the phone's foreground app, or null when it cannot be read. */
+const foregroundPackage = async (adb, serial) => {
+    const r = await run(adb, ['-s', serial, 'shell', 'dumpsys', 'activity', 'activities']);
+    return r.ok ? parseForegroundPackage(r.value) : null;
 };
 /**
  * Make a device socket reachable on a local port. Reuses an existing forward
@@ -19053,6 +20177,67 @@ const listReverses = async (adb, serial) => {
     return r.ok ? ok(parseForwards(r.value)) : r;
 };
 
+const REMOTE_EXTENSION_DIR = '/data/local/tmp/pwa-debug-extension';
+const COMMAND_LINE_FILE = '/data/local/tmp/chrome-command-line';
+/** Packages known to have no extension system (stock Chrome on Android). */
+const NO_EXTENSIONS = new Set(['com.android.chrome', 'com.chrome.beta', 'com.chrome.dev', 'com.chrome.canary']);
+const step = (label, ...args) => Object.freeze({ label, args: Object.freeze(args) });
+const restart = (pkg) => [
+    step(`stop ${pkg}`, 'shell', 'am', 'force-stop', pkg),
+    step(`start ${pkg}`, 'shell', 'monkey', '-p', pkg, '-c', 'android.intent.category.LAUNCHER', '1'),
+];
+/** Steps that load the extension from `localDir` into `pkg` on its next start. */
+const planExtensionLoad = (input) => Object.freeze([
+    step('remove the previous copy', 'shell', 'rm', '-rf', REMOTE_EXTENSION_DIR),
+    step('copy the extension to the phone', 'push', input.localDir, REMOTE_EXTENSION_DIR),
+    step('make it readable by the browser', 'shell', 'chmod', '-R', 'a+rX', REMOTE_EXTENSION_DIR),
+    step(`mark ${input.pkg} as the debug app (enables the command-line file)`, 'shell', 'am', 'set-debug-app', '--persistent', input.pkg),
+    step('write --load-extension to the command-line file', 'shell', `echo "_ --load-extension=${REMOTE_EXTENSION_DIR}" > ${COMMAND_LINE_FILE}`),
+    step(`expose the host's WebSocket link (port ${input.linkPort})`, 'reverse', `tcp:${input.linkPort}`, `tcp:${input.linkPort}`),
+    ...restart(input.pkg),
+]);
+/** Steps that undo planExtensionLoad (the reverse mapping is harmless and kept). */
+const planExtensionRemove = (pkg) => Object.freeze([
+    step('remove the command-line file', 'shell', 'rm', '-f', COMMAND_LINE_FILE),
+    step('clear the debug app', 'shell', 'am', 'clear-debug-app'),
+    step('remove the extension copy', 'shell', 'rm', '-rf', REMOTE_EXTENSION_DIR),
+    ...restart(pkg),
+]);
+/**
+ * The browser to provision: the requested package (refused when it has no
+ * extension system), or else the only running non-Chrome browser exposing a
+ * DevTools socket.
+ */
+const pickExtensionBrowser = (sockets, wanted) => {
+    if (wanted !== undefined) {
+        return NO_EXTENSIONS.has(wanted)
+            ? { ok: false, error: `${wanted} has no extension system on Android; use a Chromium fork that supports extensions (e.g. Bare, org.barebrowser).` }
+            : { ok: true, pkg: wanted };
+    }
+    const candidates = [
+        ...new Set(sockets
+            .filter((s) => s.kind === 'browser' && s.package !== undefined && !NO_EXTENSIONS.has(s.package))
+            .map((s) => s.package)),
+    ];
+    if (candidates.length === 1)
+        return { ok: true, pkg: candidates[0] };
+    return candidates.length === 0
+        ? { ok: false, error: 'no extension-capable browser is running on the phone; open it (e.g. Bare) or pass browser: "<package>".' }
+        : { ok: false, error: `several browsers are running (${candidates.join(', ')}); pass browser: "<package>".` };
+};
+
+/**
+ * Pure: the hint for a phone call that timed out, given the browser that holds
+ * the tab and the app in the foreground. Android freezes background apps, so
+ * their tabs stop running script and every CDP evaluate times out.
+ */
+const phoneTimeoutHint = (browserPackage, foreground) => {
+    if (foreground === null || foreground === browserPackage)
+        return null;
+    return browserPackage !== undefined
+        ? `${browserPackage} is in the background on the phone (foreground app: ${foreground}). Android freezes background browser tabs, so calls to this tab time out. Ask the user to bring ${browserPackage} to the front (or attach to a tab in the app that is in front), then retry.`
+        : `The phone's foreground app is ${foreground}. If that is not the browser holding this tab, Android has frozen the tab in the background; bring that browser to the front, then retry.`;
+};
 const fail = (kind, message, extra) => Object.freeze({ ok: false, kind, message, ...extra });
 /** Choose the device: the given serial, or the only authorized one. */
 const pickDevice = (devices, serial) => {
@@ -19104,6 +20289,8 @@ const createAndroidBridge = (deps) => {
     const createdForwards = new Map();
     const createdReverses = new Map();
     let adbCache = null;
+    // Phone tabs this bridge attached: connection id -> device + browser package.
+    const phoneTabs = new Map();
     const adbContext = async () => {
         if (adbCache !== null)
             return { ok: true, adb: adbCache };
@@ -19180,6 +20367,10 @@ const createAndroidBridge = (deps) => {
             const candidates = 'candidates' in r && r.candidates !== undefined ? r.candidates.map((c) => ({ id: c.id, url: c.url })) : undefined;
             return fail('attach_failed', r.error, candidates !== undefined ? { candidates } : undefined);
         }
+        phoneTabs.set(r.connectionId, {
+            serial: device.serial,
+            ...(chosen.socket.package !== undefined ? { package: chosen.socket.package } : {}),
+        });
         return Object.freeze({
             ok: true,
             serial: device.serial,
@@ -19207,7 +20398,50 @@ const createAndroidBridge = (deps) => {
         createdForwards.clear();
         createdReverses.clear();
     };
-    return Object.freeze({ devices, attach, cleanup });
+    const explainTimeout = async (connectionId) => {
+        const tab = phoneTabs.get(connectionId);
+        if (tab === undefined || adbCache === null)
+            return null;
+        return phoneTimeoutHint(tab.package, await foregroundPackage(adbCache, tab.serial));
+    };
+    const provisionExtension = async (opts) => {
+        const ctx = await adbContext();
+        if (!ctx.ok)
+            return ctx;
+        const listed = await listDevices(ctx.adb);
+        if (!listed.ok)
+            return fail(listed.kind, listed.message);
+        const picked = pickDevice(listed.value, opts.serial);
+        if (!picked.ok)
+            return picked;
+        const { device } = picked;
+        const sockets = await listSockets(ctx.adb, device.serial);
+        const browser = pickExtensionBrowser(sockets.ok ? sockets.value : [], opts.browser);
+        if (!browser.ok)
+            return fail('no_browser', browser.error, sockets.ok ? { sockets: sockets.value } : undefined);
+        if (opts.remove !== true && opts.extensionDir === undefined) {
+            return fail('provision_failed', 'the pwa-debug extension build was not found on this machine (build the host and extension)');
+        }
+        const plan = opts.remove === true
+            ? planExtensionRemove(browser.pkg)
+            : planExtensionLoad({ pkg: browser.pkg, localDir: opts.extensionDir, linkPort: opts.linkPort });
+        const done = [];
+        for (const s of plan) {
+            const r = await runOnDevice(ctx.adb, device.serial, s.args);
+            if (!r.ok)
+                return fail('provision_failed', `${s.label} failed: ${r.message}`);
+            done.push(s.label);
+        }
+        return Object.freeze({
+            ok: true,
+            serial: device.serial,
+            ...(device.model !== undefined ? { model: device.model } : {}),
+            browser: browser.pkg,
+            removed: opts.remove === true,
+            steps: Object.freeze(done),
+        });
+    };
+    return Object.freeze({ devices, attach, cleanup, explainTimeout, provisionExtension });
 };
 
 const DEFAULT_ADB_TIMEOUT_MS = 15_000;
@@ -19303,13 +20537,12 @@ const runMcpMode = async () => {
     const hostVersion = await readHostVersion();
     const settingsStore = createSettingsStore();
     await settingsStore.init();
-    // Warn about sandbox-temp profile dirs left by a previous crashed run.
-    // Graceful shutdown cleans its own, so survivors mean a SIGKILL/crash.
-    // Warn-only — mkdtemp names don't identify the owner, so we can't safely
-    // auto-remove (a concurrent host may still be using one).
-    const lingering = findLingeringTempProfiles();
-    if (lingering.length > 0) {
-        stderr.write(`[pwa-debug-host mcp] note: ${lingering.length} lingering sandbox-temp profile dir(s) under ${tmpdir()} (e.g. ${lingering[0]}) from a previous run. Cleaned automatically on graceful shutdown; if no other pwa-debug host is running, remove ${join(tmpdir(), 'pwa-debug-*')} to reclaim space.\n`);
+    // Reclaim sandbox-temp profile dirs from earlier hosts whose browser has
+    // exited. Dirs a still-running browser holds (it outlived its host, as
+    // detached launches do) are kept, so a restarted host can reattach to them.
+    const reclaim = reclaimLingeringTempProfiles();
+    if (reclaim.removed.length > 0 || reclaim.kept.length > 0) {
+        stderr.write(`[pwa-debug-host mcp] sandbox-temp profiles under ${tmpdir()}: removed ${reclaim.removed.length} no longer in use, kept ${reclaim.kept.length} still held by a running browser (or newer than the grace period).\n`);
     }
     // M8: one host-process session id scopes all archive output for this run.
     // Boot-time prune reaps anything from prior sessions before the writer
@@ -19335,6 +20568,54 @@ const runMcpMode = async () => {
         sessionId: hostSessionId,
         onEvict: bridgeWriterToOnEvict(archiveWriter),
     });
+    // Persona bindings: a named sandbox-persistent launch learns its extension
+    // connection id over CDP. Re-learn in the background when a lookup misses
+    // or a new connection registers that no persona claims yet (the extension
+    // was still starting at launch, the host restarted, or the profile was
+    // recreated with a new instance id). One in-flight probe per port.
+    const relearning = new Set();
+    const relearnPersona = (port) => {
+        if (relearning.has(port))
+            return;
+        relearning.add(port);
+        void identifyConnectionImpl(port)
+            .then((connectionId) => {
+            if (connectionId !== null)
+                getLaunchRegistry().setConnectionId(port, connectionId);
+        })
+            .finally(() => relearning.delete(port));
+    };
+    // pdl_name_connection aliases. Extension-connection names survive a host
+    // restart (their ids are stable) but expire after NAME_MAX_AGE_MS without
+    // being seen, so separate test runs start clean; CDP names stay in memory.
+    const namesPath = (() => {
+        try {
+            return xdgConfigPath('connection-names.json');
+        }
+        catch {
+            return null;
+        }
+    })();
+    const savedNames = namesPath === null
+        ? []
+        : await readFile(namesPath, 'utf8')
+            .then((raw) => freshSavedNames(parseSavedNames(JSON.parse(raw)), Date.now()))
+            .catch(() => []);
+    const connectionNames = createConnectionNameStore({
+        initial: savedNames,
+        isLive: (id) => (ipcServerRef?.listConnections() ?? []).some((c) => c.extensionId === id),
+        ...(namesPath !== null ? { persist: (saved) => atomicWriteJson(namesPath, saved) } : {}),
+    });
+    const connectionKind = (id) => (isCdpConnectionId(id) ? 'cdp' : 'extension');
+    const personas = () => [
+        ...namedLaunches(getLaunchRegistry().list()).map((l) => Object.freeze({ ...l, source: 'launch' })),
+        ...connectionNames.list().map((n) => Object.freeze({
+            name: n.name,
+            browser: connectionKind(n.connectionId),
+            connectionId: n.connectionId,
+            source: 'named',
+        })),
+    ];
     // The ipcServer reference is needed inside its own onRegister callback for
     // the initial snapshot push; bind via a late-initialized holder.
     let ipcServerRef = null;
@@ -19343,6 +20624,16 @@ const runMcpMode = async () => {
         extraSocketPaths,
         onRegister: (info) => {
             ipcServerRef?.sendTo(info.extensionId, snapshotEvent(settingsStore));
+            const bound = personas();
+            if (bound.some((p) => p.connectionId === info.extensionId))
+                return;
+            const live = new Set((ipcServerRef?.listConnections() ?? []).map((c) => c.extensionId));
+            for (const p of bound) {
+                if (p.source !== 'launch' || p.port === undefined)
+                    continue;
+                if (p.connectionId === undefined || !live.has(p.connectionId))
+                    relearnPersona(p.port);
+            }
         },
         onEvent: (extensionId, env) => dispatchCapturesEvent(capturesRegistry, extensionId, env, {
             onMismatch: (msg) => stderr.write(`[pwa-debug-host mcp] ${msg}\n`),
@@ -19370,8 +20661,36 @@ const runMcpMode = async () => {
             onInvalid: (msg) => stderr.write(`[pwa-debug-host mcp] ${msg}\n`),
         }),
     });
-    const router = createTransportRouter([fromIpcServer(ipcServer), cdpTransport]);
     const android = createAndroidBridge({ adb: defaultAdbDeps(), cdp: cdpTransport });
+    // Phone tabs time out when their browser is backgrounded (Android freezes
+    // it); the hint says so instead of a bare timeout.
+    const router = createTransportRouter([
+        fromIpcServer(ipcServer),
+        withTimeoutHints(cdpTransport, android.explainTimeout),
+    ]);
+    // WebSocket link for extensions without native messaging (Android forks).
+    // Accepts only registered or bundled pwa-debug extension origins. A port
+    // already in use (another host) leaves this host on native messaging only.
+    const allowLinkOrigin = async (origin) => {
+        const id = extensionIdOfOrigin(origin);
+        if (id === null)
+            return null;
+        const state = await loadHostState(defaultStatePath());
+        if (state.extensionIds.includes(id))
+            return id;
+        const dir = resolveExtensionPath(process.env);
+        const bundled = dir === null ? null : await deriveBundledExtensionId(join(dir, 'manifest.json'), (f) => readFile(f, 'utf8'));
+        return bundled === id ? id : null;
+    };
+    const wsLink = await startWsLinkServer({
+        port: WS_LINK_PORT,
+        allowOrigin: allowLinkOrigin,
+        attachChannel: ipcServer.attachChannel,
+        log: (line) => stderr.write(`[pwa-debug-host mcp] ${line}\n`),
+    }).catch((err) => {
+        stderr.write(`[pwa-debug-host mcp] ws link not started on 127.0.0.1:${WS_LINK_PORT}: ${err.message}\n`);
+        return null;
+    });
     const unsubscribeSettings = settingsStore.subscribe((change) => {
         broadcastChange(router, settingsStore, change);
     });
@@ -19381,18 +20700,26 @@ const runMcpMode = async () => {
             ipcServer: router,
             cdp: cdpTransport,
             android,
+            personas,
+            relearnPersona,
+            nameConnection: connectionNames.set,
+            unnameConnection: connectionNames.remove,
+            dropNamesFor: connectionNames.removeForConnections,
             hostVersion,
             capturesRegistry,
             settingsStore,
         });
         const transport = new StdioServerTransport();
         await server.connect(transport);
-        stderr.write(`[pwa-debug-host mcp] server up on stdio; ${TOOLS.length} tools registered; ipc socket=${socketPath}${extraSocketPaths.length > 0 ? ` (+${extraSocketPaths.length} snap socket(s): ${extraSocketPaths.join(', ')})` : ''}\n`);
+        stderr.write(`[pwa-debug-host mcp] server up on stdio; ${TOOLS.length} tools registered; ipc socket=${socketPath}${extraSocketPaths.length > 0 ? ` (+${extraSocketPaths.length} snap socket(s): ${extraSocketPaths.join(', ')})` : ''}${wsLink !== null ? `; ws link 127.0.0.1:${wsLink.port}` : ''}\n`);
         const reason = await waitForShutdown();
         stderr.write(`[pwa-debug-host mcp] ${reason}; shutting down\n`);
     }
     finally {
         unsubscribeSettings();
+        // Save name last-seen times while the connections are still listed.
+        await connectionNames.checkpoint();
+        await wsLink?.close().catch(() => undefined);
         await router.close();
         // Remove only the adb forwards/reverses this host created.
         await android.cleanup().catch(() => undefined);
@@ -19411,7 +20738,11 @@ const detectMode = (userArgs) => {
 const main = async (userArgs = process.argv.slice(2)) => {
     if (detectMode(userArgs) === 'nmh') {
         await runNmhMode({ origin: userArgs[0] ?? '' });
-        return;
+        // NMH mode ends when its IPC link to the host or the browser's port
+        // closes, but the still-open stdin keeps the event loop alive. Without an
+        // explicit exit the browser never sees its native port drop, so the
+        // extension cannot reconnect to a restarted host.
+        process.exit(0);
     }
     await runMcpMode();
 };

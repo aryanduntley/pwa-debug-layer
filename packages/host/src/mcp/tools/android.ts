@@ -38,9 +38,16 @@ const STEPS_BY_KIND: Readonly<Record<AndroidFailure['kind'], readonly string[]>>
   attach_failed: [
     'Reached the phone browser but could not attach to a page. If several tabs are open pass url_contains or target_id; or pass open_url to open a fresh tab.',
   ],
+  no_browser: [
+    'Open the extension-capable browser on the phone (e.g. Bare, package org.barebrowser) so it shows up, or pass browser: "<package>". Stock Chrome on Android cannot load extensions; drive it with pdl_android_attach instead.',
+  ],
+  provision_failed: [
+    'An adb step failed; the error names it. Check the phone is unlocked and still authorized (pdl_android_devices), then retry. remove: true undoes the steps that ran.',
+  ],
 });
 
-const failure = (f: AndroidFailure): ToolResponse =>
+/** Error response for an Android bridge failure, with what to tell the user. */
+export const androidFailureResponse = (f: AndroidFailure): ToolResponse =>
   errorResponse(f.message, [
     ...STEPS_BY_KIND[f.kind],
     ...(f.candidates !== undefined && f.candidates.length > 0
@@ -77,7 +84,7 @@ const attachSchema = {
 const devicesHandler = async (_args: Record<string, never>, ctx: ToolContext): Promise<ToolResponse> => {
   if (ctx.android === undefined) return NO_ANDROID;
   const r = await ctx.android.devices();
-  if (!r.ok) return failure(r);
+  if (!r.ok) return androidFailureResponse(r);
   const ready = r.devices.filter((d) => d.state === 'device');
   return okResponse(
     { adbPath: r.adbPath, devices: r.devices },
@@ -108,7 +115,7 @@ const attachHandler = async (
     ...(args.reload !== undefined ? { reload: args.reload } : {}),
     ...(args.reverse_ports !== undefined ? { reversePorts: args.reverse_ports } : {}),
   });
-  if (!r.ok) return failure(r);
+  if (!r.ok) return androidFailureResponse(r);
   return okResponse(r, [
     `Attached to the phone (${r.model ?? r.serial}). Pass extension_id: "${r.connectionId}" to the other pwa-debug tools: pdl_navigate, pdl_click, pdl_tap, pdl_swipe, react_tree, store_get_state, console_tail, network_tail, sw_status, ... The user sees every action live on the phone.`,
     ...(r.reversed.length > 0

@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>multi-persona chat</title>
+  <style>
+    body { font: 15px/1.4 system-ui, sans-serif; margin: 1.5rem; max-width: 40rem; }
+    #log { list-style: none; padding: 0; border: 1px solid #ccc; min-height: 8rem; }
+    #log li { padding: .25rem .5rem; border-bottom: 1px solid #eee; }
+    #log li.mine { background: #eef6ff; }
+    form { display: flex; gap: .5rem; margin-top: .75rem; }
+    #text { flex: 1; }
+  </style>
+</head>
+<body>
+  <h1>Chat as <span id="me">?</span></h1>
+  <p>Online: <span id="online">-</span></p>
+  <ul id="log" aria-label="messages"></ul>
+  <form id="compose">
+    <input id="text" name="text" aria-label="message" autocomplete="off" maxlength="500">
+    <button type="submit">Send</button>
+  </form>
+  <script>
+    // Persona: ?as=<name> on first visit, then remembered per browser profile.
+    const fromQuery = new URLSearchParams(location.search).get('as');
+    if (fromQuery) localStorage.setItem('persona', fromQuery);
+    const me = localStorage.getItem('persona') ?? 'anonymous';
+    document.getElementById('me').textContent = me;
+
+    const log = document.getElementById('log');
+    const render = (msg) => {
+      const li = document.createElement('li');
+      li.dataset.id = String(msg.id);
+      li.dataset.from = msg.from;
+      if (msg.from === me) li.className = 'mine';
+      li.textContent = `${msg.from}: ${msg.text}`;
+      log.append(li);
+    };
+
+    const events = new EventSource(`/events?as=${encodeURIComponent(me)}`);
+    events.addEventListener('history', (e) => JSON.parse(e.data).forEach(render));
+    events.addEventListener('message', (e) => {
+      const msg = JSON.parse(e.data);
+      render(msg);
+      if (msg.from !== me) console.log(`[chat] ${me} received from ${msg.from}: ${msg.text}`);
+    });
+    events.addEventListener('presence', (e) => {
+      document.getElementById('online').textContent = JSON.parse(e.data).join(', ');
+    });
+
+    document.getElementById('compose').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const input = document.getElementById('text');
+      const text = input.value.trim();
+      if (!text) return;
+      const res = await fetch('/send', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ from: me, text }),
+      });
+      if (!res.ok) console.error('[chat] send failed', res.status, await res.text());
+      else input.value = '';
+    });
+  </script>
+</body>
+</html>

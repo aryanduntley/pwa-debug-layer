@@ -5,12 +5,20 @@ import {
   listDevices,
   listReverses,
   listSockets,
+  foregroundPackage,
+  runOnDevice,
   removeForward,
   removeReverse,
   reversePort,
   type AdbContext,
 } from './adb.js';
 import type { AdbDeps } from './node_deps.js';
+import {
+  pickExtensionBrowser,
+  planExtensionLoad,
+  planExtensionRemove,
+  type AdbStep,
+} from './extension_provision.js';
 import type { AdbDevice, AdbFailureKind, DevtoolsSocket } from './parse.js';
 
 export type AndroidDeviceReport = AdbDevice & {
@@ -20,7 +28,7 @@ export type AndroidDeviceReport = AdbDevice & {
 
 export type AndroidFailure = {
   readonly ok: false;
-  readonly kind: AdbFailureKind | 'no_socket' | 'ambiguous_socket' | 'attach_failed';
+  readonly kind: AdbFailureKind | 'no_socket' | 'ambiguous_socket' | 'attach_failed' | 'no_browser' | 'provision_failed';
   readonly message: string;
   readonly devices?: readonly AdbDevice[];
   readonly sockets?: readonly DevtoolsSocket[];
@@ -67,6 +75,50 @@ export type AndroidBridge = {
   readonly attach: (opts: AndroidAttachOptions) => Promise<AndroidAttachResult>;
   /** Remove the forwards and reverses this bridge created. */
   readonly cleanup: () => Promise<void>;
+  /**
+   * For a connection this bridge attached: why a call to it may have timed
+   * out (its browser is in the background on the phone). Null when the
+   * connection is not a phone tab or the browser is in front.
+   */
+  readonly explainTimeout: (connectionId: string) => Promise<string | null>;
+  /** Load (or with remove, unload) the extension into a phone browser over adb. */
+  readonly provisionExtension: (opts: ProvisionExtensionOptions) => Promise<ProvisionExtensionResult>;
+};
+
+export type ProvisionExtensionOptions = {
+  readonly serial?: string;
+  /** Browser package; default: the only running extension-capable browser. */
+  readonly browser?: string;
+  readonly remove?: boolean;
+  /** Unpacked extension dir on this machine (required to load). */
+  readonly extensionDir?: string;
+  readonly linkPort: number;
+};
+
+export type ProvisionExtensionResult =
+  | {
+      readonly ok: true;
+      readonly serial: string;
+      readonly model?: string;
+      readonly browser: string;
+      readonly removed: boolean;
+      readonly steps: readonly string[];
+    }
+  | AndroidFailure;
+
+/**
+ * Pure: the hint for a phone call that timed out, given the browser that holds
+ * the tab and the app in the foreground. Android freezes background apps, so
+ * their tabs stop running script and every CDP evaluate times out.
+ */
+export const phoneTimeoutHint = (
+  browserPackage: string | undefined,
+  foreground: string | null,
+): string | null => {
+  if (foreground === null || foreground === browserPackage) return null;
+  return browserPackage !== undefined
+    ? `${browserPackage} is in the background on the phone (foreground app: ${foreground}). Android freezes background browser tabs, so calls to this tab time out. Ask the user to bring ${browserPackage} to the front (or attach to a tab in the app that is in front), then retry.`
+    : `The phone's foreground app is ${foreground}. If that is not the browser holding this tab, Android has frozen the tab in the background; bring that browser to the front, then retry.`;
 };
 
 export type AndroidBridgeDeps = {
@@ -132,6 +184,8 @@ export const createAndroidBridge = (deps: AndroidBridgeDeps): AndroidBridge => {
   const createdForwards = new Map<string, { readonly serial: string; readonly port: number }>();
   const createdReverses = new Map<string, { readonly serial: string; readonly port: number }>();
   let adbCache: AdbContext | null = null;
+  // Phone tabs this bridge attached: connection id -> device + browser package.
+  const phoneTabs = new Map<string, { readonly serial: string; readonly package?: string }>();
 
   const adbContext = async (): Promise<{ readonly ok: true; readonly adb: AdbContext } | AndroidFailure> => {
     if (adbCache !== null) return { ok: true, adb: adbCache };
@@ -204,6 +258,10 @@ export const createAndroidBridge = (deps: AndroidBridgeDeps): AndroidBridge => {
       const candidates = 'candidates' in r && r.candidates !== undefined ? r.candidates.map((c) => ({ id: c.id, url: c.url })) : undefined;
       return fail('attach_failed', r.error, candidates !== undefined ? { candidates } : undefined);
     }
+    phoneTabs.set(r.connectionId, {
+      serial: device.serial,
+      ...(chosen.socket.package !== undefined ? { package: chosen.socket.package } : {}),
+    });
     return Object.freeze({
       ok: true as const,
       serial: device.serial,
@@ -232,5 +290,45 @@ export const createAndroidBridge = (deps: AndroidBridgeDeps): AndroidBridge => {
     createdReverses.clear();
   };
 
-  return Object.freeze({ devices, attach, cleanup });
+  const explainTimeout = async (connectionId: string): Promise<string | null> => {
+    const tab = phoneTabs.get(connectionId);
+    if (tab === undefined || adbCache === null) return null;
+    return phoneTimeoutHint(tab.package, await foregroundPackage(adbCache, tab.serial));
+  };
+
+  const provisionExtension = async (opts: ProvisionExtensionOptions): Promise<ProvisionExtensionResult> => {
+    const ctx = await adbContext();
+    if (!ctx.ok) return ctx;
+    const listed = await listDevices(ctx.adb);
+    if (!listed.ok) return fail(listed.kind, listed.message);
+    const picked = pickDevice(listed.value, opts.serial);
+    if (!picked.ok) return picked;
+    const { device } = picked;
+    const sockets = await listSockets(ctx.adb, device.serial);
+    const browser = pickExtensionBrowser(sockets.ok ? sockets.value : [], opts.browser);
+    if (!browser.ok) return fail('no_browser', browser.error, sockets.ok ? { sockets: sockets.value } : undefined);
+    if (opts.remove !== true && opts.extensionDir === undefined) {
+      return fail('provision_failed', 'the pwa-debug extension build was not found on this machine (build the host and extension)');
+    }
+    const plan: readonly AdbStep[] =
+      opts.remove === true
+        ? planExtensionRemove(browser.pkg)
+        : planExtensionLoad({ pkg: browser.pkg, localDir: opts.extensionDir as string, linkPort: opts.linkPort });
+    const done: string[] = [];
+    for (const s of plan) {
+      const r = await runOnDevice(ctx.adb, device.serial, s.args);
+      if (!r.ok) return fail('provision_failed', `${s.label} failed: ${r.message}`);
+      done.push(s.label);
+    }
+    return Object.freeze({
+      ok: true as const,
+      serial: device.serial,
+      ...(device.model !== undefined ? { model: device.model } : {}),
+      browser: browser.pkg,
+      removed: opts.remove === true,
+      steps: Object.freeze(done),
+    });
+  };
+
+  return Object.freeze({ devices, attach, cleanup, explainTimeout, provisionExtension });
 };

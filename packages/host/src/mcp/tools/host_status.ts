@@ -86,7 +86,15 @@ export const hostStatusHandler = async (
     const launcherPath = safeLauncherPath();
     const launcherOnDisk = launcherPath !== null && (await fileExists(launcherPath));
 
-    const activeConnections = ctx.ipcServer.listConnections();
+    const personaOf = new Map(
+      (ctx.personas?.() ?? []).flatMap((p) =>
+        p.connectionId !== undefined ? [[p.connectionId, p.name] as const] : [],
+      ),
+    );
+    const activeConnections = ctx.ipcServer.listConnections().map((c) => {
+      const persona = personaOf.get(c.extensionId);
+      return persona !== undefined ? Object.freeze({ ...c, persona }) : c;
+    });
     const extensionConnections = activeConnections.filter((c) => c.kind !== 'cdp');
     const cdpConnections = activeConnections.filter((c) => c.kind === 'cdp');
 

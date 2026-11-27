@@ -1,8 +1,11 @@
 import { createFrameReader, frameMessage } from '../../native-messaging/framing.js';
+import { isValidInstanceId } from './connection_id.js';
 
 export type IpcRegisterEnvelope = {
   readonly type: 'register';
   readonly extensionId: string;
+  /** Per-profile extension instance id; absent from legacy extensions. */
+  readonly instanceId?: string;
 };
 
 export type IpcRequestEnvelope = {
@@ -58,7 +61,15 @@ export const parseIpcEnvelope = (value: unknown): IpcEnvelope => {
     if (typeof value['extensionId'] !== 'string') {
       throw new Error('ipc envelope: register.extensionId is not a string');
     }
-    return Object.freeze({ type, extensionId: value['extensionId'] });
+    const instanceId = value['instanceId'];
+    if (instanceId !== undefined && !isValidInstanceId(instanceId)) {
+      throw new Error('ipc envelope: register.instanceId must match [A-Za-z0-9_-]{1,64} or be absent');
+    }
+    return Object.freeze({
+      type,
+      extensionId: value['extensionId'],
+      ...(instanceId !== undefined && { instanceId }),
+    });
   }
   if (type === 'request') {
     if (typeof value['requestId'] !== 'string') {
